@@ -10,10 +10,22 @@
 
 mod chunk;
 mod custom;
+pub mod decode;
+pub mod import;
 mod level;
 mod materials;
+pub mod merge;
 mod trees;
 mod underground;
+
+pub use decode::{is_air, is_fluid, is_man_made, is_vegetation_or_tree, terrain_for_block};
+pub use import::{
+    import_minecraft, import_minecraft_with_progress, ImportError, ImportOptions, ImportStats,
+    ReadOnlyMode,
+};
+pub use merge::{
+    merge_minecraft, merge_minecraft_with_progress, MergeError, MergeOptions, MergeStats,
+};
 
 use groundwork_core::{Dimension, DimensionKind, World, TILE_SIZE};
 use std::fmt;
@@ -116,6 +128,9 @@ pub enum Error {
     Region(groundwork_anvil::Error),
     Refused(String),
 }
+
+/// Alias for [`Error`] used when disambiguating export vs import/merge errors.
+pub type ExportError = Error;
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

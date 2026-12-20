@@ -2,13 +2,154 @@
 //! settings the Rust model has so far.
 
 use crate::{Error, McVersion, Outside};
-use groundwork_core::{GameMode, World};
+use groundwork_core::{DimensionKind, GameMode, World};
 use groundwork_nbt::{compound, Compound, List, Tag, TAG_COMPOUND, TAG_STRING};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// NBT format version of Anvil level.dat files.
 const ANVIL_VERSION: i32 = 19133;
+
+/// Metadata extracted from an existing Minecraft `level.dat`.
+#[derive(Debug, Clone)]
+pub(crate) struct LevelMeta {
+    pub name: String,
+    pub seed: u64,
+    pub spawn: (i32, i32),
+    pub game_mode: GameMode,
+    pub allow_cheats: bool,
+    pub map_features: bool,
+}
+
+/// Errors encountered while reading or updating `level.dat`.
+pub(crate) enum LevelDatError {
+    Missing(PathBuf),
+    Invalid(String),
+    Nbt(groundwork_nbt::Error),
+}
+
+/// Reads metadata from `save_dir/level.dat`.
+pub(crate) fn read_level_dat(save_dir: &Path) -> Result<LevelMeta, LevelDatError> {
+    let path = save_dir.join("level.dat");
+    if !path.is_file() {
+        return Err(LevelDatError::Missing(path));
+    }
+    let (_, root) = groundwork_nbt::read_file(&path).map_err(LevelDatError::Nbt)?;
+    let data = root
+        .get("Data")
+        .and_then(Tag::as_compound)
+        .ok_or_else(|| LevelDatError::Invalid("level.dat is missing a Data compound".into()))?;
+
+    let fallback_name = save_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Imported World");
+    let name = data
+        .get("LevelName")
+        .and_then(Tag::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name)
+        .to_owned();
+
+    let world_gen = data.get("WorldGenSettings").and_then(Tag::as_compound);
+    let seed = world_gen
+        .and_then(|wg| wg.get("seed"))
+        .and_then(Tag::as_i64)
+        .or_else(|| data.get("RandomSeed").and_then(Tag::as_i64))
+        .unwrap_or(0) as u64;
+
+    let hardcore = data
+        .get("hardcore")
+        .and_then(Tag::as_i64)
+        .is_some_and(|v| v != 0);
+    let game_type = data.get("GameType").and_then(Tag::as_i64).unwrap_or(0);
+    let game_mode = if hardcore {
+        GameMode::Hardcore
+    } else {
+        match game_type {
+            1 => GameMode::Creative,
+            2 => GameMode::Adventure,
+            3 => GameMode::Spectator,
+            _ => GameMode::Survival,
+        }
+    };
+
+    let allow_cheats = data
+        .get("allowCommands")
+        .and_then(Tag::as_i64)
+        .is_some_and(|v| v != 0);
+
+    let map_features = world_gen
+        .and_then(|wg| wg.get("generate_features"))
+        .and_then(Tag::as_i64)
+        .or_else(|| data.get("MapFeatures").and_then(Tag::as_i64))
+        .is_none_or(|v| v != 0);
+
+    // Support both Minecraft 1.21.9+ (`spawn.pos: IntArray[x, y, z]`) and legacy `SpawnX`/`SpawnZ`.
+    let spawn = data
+        .get("spawn")
+        .and_then(Tag::as_compound)
+        .and_then(|s| s.get("pos"))
+        .and_then(|t| match t {
+            Tag::IntArray(pos) if pos.len() >= 3 => Some((pos[0], pos[2])),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            let sx = data.get("SpawnX").and_then(Tag::as_i64).unwrap_or(0) as i32;
+            let sz = data.get("SpawnZ").and_then(Tag::as_i64).unwrap_or(0) as i32;
+            (sx, sz)
+        });
+
+    Ok(LevelMeta {
+        name,
+        seed,
+        spawn,
+        game_mode,
+        allow_cheats,
+        map_features,
+    })
+}
+
+/// Updates spawn coordinates in an existing `level.dat` when `world.spawn` falls
+/// inside an Overworld tile, preserving all other existing `level.dat` fields.
+pub(crate) fn update_level_dat_spawn(world: &World, save_dir: &Path) -> Result<(), LevelDatError> {
+    let path = save_dir.join("level.dat");
+    if !path.is_file() {
+        return Err(LevelDatError::Missing(path));
+    }
+    let (root_name, mut root) = groundwork_nbt::read_file(&path).map_err(LevelDatError::Nbt)?;
+    let data = root
+        .get_mut("Data")
+        .and_then(|t| match t {
+            Tag::Compound(c) => Some(c),
+            _ => None,
+        })
+        .ok_or_else(|| LevelDatError::Invalid("level.dat is missing a Data compound".into()))?;
+
+    let spawn_y = world.dimension(DimensionKind::Overworld).and_then(|d| {
+        let (x, z) = world.spawn;
+        let ground = d.int_height_at(x, z)?;
+        let water = d.water_level_at(x, z)?;
+        Some((ground.max(water) + 1).clamp(d.min_height, d.max_height - 1))
+    });
+
+    if let Some(sy) = spawn_y {
+        let (sx, sz) = world.spawn;
+        data.insert("SpawnX".into(), Tag::Int(sx));
+        data.insert("SpawnY".into(), Tag::Int(sy));
+        data.insert("SpawnZ".into(), Tag::Int(sz));
+        if let Some(Tag::Compound(spawn_tag)) = data.get_mut("spawn") {
+            if matches!(spawn_tag.get("pos"), Some(Tag::IntArray(_))) {
+                spawn_tag.insert("pos".into(), Tag::IntArray(vec![sx, sy, sz]));
+            }
+        }
+    }
+
+    groundwork_nbt::write_file(&path, &root_name, &root, groundwork_nbt::Compression::Gzip)
+        .map_err(LevelDatError::Nbt)?;
+    Ok(())
+}
 
 pub fn write_level_dat(
     world: &World,

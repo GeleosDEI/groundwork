@@ -1005,3 +1005,712 @@ fn custom_objects_cross_chunk_rotation_and_extend_foundation() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Helper that modifies specific blocks and optional block_entities inside an
+/// existing exported chunk in `r.0.0.mca`, preserving all other chunk data.
+fn patch_chunk(
+    save_dir: &Path,
+    cx: i32,
+    cz: i32,
+    edits: &[(i32, i32, i32, &str)],
+    block_entities: Option<Vec<groundwork_nbt::Compound>>,
+    inhabited_time: Option<i64>,
+) {
+    let path = save_dir.join("region").join("r.0.0.mca");
+    let mut region = groundwork_anvil::RegionFile::open(&path).unwrap();
+    let mut nbt = region.read_chunk(cx, cz).unwrap().unwrap();
+    let mut decoded = crate::decode::DecodedChunk::decode(&nbt);
+    for &(lx, y, lz, spec) in edits {
+        let id = decoded.blocks.id(spec);
+        decoded.blocks.put(lx, y, lz, id);
+    }
+    let min_y = decoded.min_y;
+    let max_y = decoded.max_y;
+    let mut sections = Vec::new();
+    for sy in min_y.div_euclid(16)..=(max_y - 1).div_euclid(16) {
+        let start = ((sy * 16 - min_y) * 256) as usize;
+        let indices = &decoded.blocks.data()[start..start + 4096];
+        sections.push(groundwork_nbt::compound! {
+            "Y" => sy as i8,
+            "block_states" => crate::chunk::block_container(&decoded.blocks, indices),
+            "biomes" => decoded.section_biome_container(sy),
+        });
+    }
+    nbt.insert(
+        "sections".into(),
+        Tag::List(groundwork_nbt::List::compounds(sections)),
+    );
+    if let Some(bes) = block_entities {
+        nbt.insert(
+            "block_entities".into(),
+            Tag::List(groundwork_nbt::List::compounds(bes)),
+        );
+    }
+    if let Some(t) = inhabited_time {
+        nbt.insert("InhabitedTime".into(), Tag::Long(t));
+    }
+    region.write_chunk(cx, cz, &nbt).unwrap();
+    region.flush().unwrap();
+}
+
+#[test]
+fn export_import_round_trip_preserves_terrain_water_lava_frost_biomes_and_meta() {
+    let mut dim = generate(&GenerateOptions {
+        width_tiles: 1,
+        length_tiles: 1,
+        hilliness: 0.0,
+        base_height: 70.0,
+        water_level: -64,
+        terrain: Terrain::BareGrass,
+        seed: 12345,
+        ..Default::default()
+    })
+    .unwrap();
+    dim.resources_level = 0;
+
+    // Raised grass hill at (2, 2).
+    dim.set_height_at(2, 2, 78.0);
+    dim.set_layer_value_at(layers::BIOME, 2, 2, biomes::find("plains").unwrap());
+
+    // Desert sand patch covering a 4x4 biome cell (16..20, 0..4).
+    let desert = biomes::find("desert").unwrap();
+    for z in 0..4 {
+        for x in 16..20 {
+            dim.set_height_at(x, z, 72.0);
+            dim.set_terrain_at(x, z, Terrain::Sand);
+            dim.set_layer_value_at(layers::BIOME, x, z, desert);
+        }
+    }
+
+    // Frozen lake at (32..36, 0..4): floor 55, water 62, FROST = 1 (ice on top of water).
+    for z in 0..4 {
+        for x in 32..36 {
+            dim.set_height_at(x, z, 55.0);
+            dim.set_water_level_at(x, z, 62);
+            dim.set_layer_value_at(layers::FROST, x, z, 1);
+        }
+    }
+    // Snowy shore at (36, 0): dry land with snow layer.
+    dim.set_layer_value_at(layers::FROST, 36, 0, 1);
+
+    // Lava pool at (48..52, 0..4): floor 58, lava 64.
+    for z in 0..4 {
+        for x in 48..52 {
+            dim.set_height_at(x, z, 58.0);
+            dim.set_water_level_at(x, z, 64);
+            dim.set_layer_value_at(layers::FLOOD_WITH_LAVA, x, z, 1);
+        }
+    }
+
+    // Diverse surface terrains at (64..73, 0).
+    let terrains = [
+        Terrain::RedSand,
+        Terrain::HardenedClay,
+        Terrain::OrangeStainedClay,
+        Terrain::Moss,
+        Terrain::PaleMoss,
+        Terrain::GrassPath,
+        Terrain::DeepSnow,
+        Terrain::Deepslate,
+        Terrain::Permadirt,
+    ];
+    for (i, &t) in terrains.iter().enumerate() {
+        dim.set_terrain_at(64 + i as i32, 0, t);
+    }
+
+    // Forest in chunk (0, 2) so trees grow on top of y=70 grass; import must recover y=70.
+    for z in 32..48 {
+        for x in 0..16 {
+            dim.set_layer_value_at(layers::DECIDUOUS, x, z, 15);
+        }
+    }
+
+    // Void chunk at (7, 7) -> world (112..128, 112..128).
+    for z in 112..128 {
+        for x in 112..128 {
+            dim.set_layer_value_at(layers::VOID, x, z, 1);
+        }
+    }
+
+    let mut world = World::new("RoundTrip", 12345, dim);
+    world.spawn = (40, 24);
+    world.game_mode = groundwork_core::GameMode::Creative;
+    world.allow_cheats = true;
+
+    let dir = temp_dir("roundtrip");
+    export(&world, &dir, &ExportOptions::default()).unwrap();
+
+    let progress_hits = std::sync::atomic::AtomicUsize::new(0);
+    let (imported, stats) =
+        import_minecraft_with_progress(&dir, &ImportOptions::default(), |done, total| {
+            assert_eq!(done, 1);
+            assert_eq!(total, 1);
+            progress_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+        .unwrap();
+
+    assert_eq!(progress_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(stats.chunks_imported, 64);
+    assert_eq!(stats.tiles_created, 1);
+    assert_eq!(stats.read_only_chunks, 0);
+    assert_eq!(imported.name, "RoundTrip");
+    assert_eq!(imported.seed, 12345);
+    assert_eq!(imported.spawn, (40, 24));
+    assert_eq!(imported.game_mode, groundwork_core::GameMode::Creative);
+    assert!(imported.allow_cheats);
+    assert_eq!(imported.imported_from.as_deref(), Some(dir.as_path()));
+
+    let idim = imported.dimension(DimensionKind::Overworld).unwrap();
+    assert_eq!(idim.resources_level, 0);
+    assert_eq!(idim.caverns_level, 0);
+
+    // Grass hill & plains biome.
+    assert_eq!(idim.int_height_at(2, 2), Some(78));
+    assert_eq!(idim.terrain_at(2, 2), Some(Terrain::Grass));
+    assert_eq!(
+        idim.layer_value_at(layers::BIOME, 2, 2),
+        Some(biomes::find("plains").unwrap())
+    );
+
+    // Desert sand & biome.
+    assert_eq!(idim.int_height_at(17, 1), Some(72));
+    assert_eq!(idim.terrain_at(17, 1), Some(Terrain::Sand));
+    assert_eq!(idim.layer_value_at(layers::BIOME, 17, 1), Some(desert));
+
+    // Frozen lake: dirt bottom at 55, water surface at 62, frost enabled.
+    assert_eq!(idim.int_height_at(33, 1), Some(55));
+    assert_eq!(idim.water_level_at(33, 1), Some(62));
+    assert_eq!(idim.layer_value_at(layers::FROST, 33, 1), Some(1));
+    assert_eq!(idim.layer_value_at(layers::FLOOD_WITH_LAVA, 33, 1), Some(0));
+    // Snowy shore: dry land at 70 with frost enabled.
+    assert_eq!(idim.int_height_at(36, 0), Some(70));
+    assert_eq!(idim.water_level_at(36, 0), Some(-64));
+    assert_eq!(idim.layer_value_at(layers::FROST, 36, 0), Some(1));
+
+    // Lava pool: height 58, lava level 64, FLOOD_WITH_LAVA = 1.
+    assert_eq!(idim.int_height_at(49, 1), Some(58));
+    assert_eq!(idim.water_level_at(49, 1), Some(64));
+    assert_eq!(idim.layer_value_at(layers::FLOOD_WITH_LAVA, 49, 1), Some(1));
+
+    // Diverse surface terrains round-trip accurately.
+    for (i, &expected) in terrains.iter().enumerate() {
+        assert_eq!(
+            idim.terrain_at(64 + i as i32, 0),
+            Some(expected),
+            "terrain mismatch at index {i}"
+        );
+    }
+
+    // Forest columns recover the underlying y=70 grass height (trees skipped).
+    for z in 32..48 {
+        for x in 0..16 {
+            assert_eq!(idim.int_height_at(x, z), Some(70));
+            assert_eq!(idim.terrain_at(x, z), Some(Terrain::Grass));
+        }
+    }
+
+    // Void chunk preserved.
+    assert_eq!(idim.layer_value_at(layers::VOID, 115, 115), Some(1));
+    assert_eq!(idim.layer_value_at(layers::VOID, 2, 2), Some(0));
+
+    // Verify 1.21.9+ `spawn.pos` compound is also parsed when present in level.dat.
+    let (root_name, mut level_nbt) = groundwork_nbt::read_file(dir.join("level.dat")).unwrap();
+    if let Some(Tag::Compound(data)) = level_nbt.get_mut("Data") {
+        data.shift_remove("SpawnX");
+        data.shift_remove("SpawnY");
+        data.shift_remove("SpawnZ");
+        data.insert(
+            "spawn".into(),
+            Tag::Compound(groundwork_nbt::compound! {
+                "pos" => vec![12i32, 75, -8],
+            }),
+        );
+    }
+    groundwork_nbt::write_file(
+        dir.join("level.dat"),
+        &root_name,
+        &level_nbt,
+        groundwork_nbt::Compression::Gzip,
+    )
+    .unwrap();
+    let (imported2, _) = import_minecraft(&dir, &ImportOptions::default()).unwrap();
+    assert_eq!(imported2.spawn, (12, -8));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn import_read_only_modes_detect_man_made_blocks() {
+    let mut dim = generate(&GenerateOptions {
+        width_tiles: 1,
+        length_tiles: 1,
+        hilliness: 0.0,
+        base_height: 70.0,
+        water_level: -64,
+        terrain: Terrain::BareGrass,
+        seed: 77,
+        ..Default::default()
+    })
+    .unwrap();
+    dim.resources_level = 0;
+
+    let world = World::new("ManMadeTest", 77, dim);
+    let dir = temp_dir("readonly-modes");
+    export(&world, &dir, &ExportOptions::default()).unwrap();
+
+    // Chunk (1, 1): above-ground house with oak_planks + chest.
+    patch_chunk(
+        &dir,
+        1,
+        1,
+        &[
+            (4, 71, 4, "minecraft:oak_planks"),
+            (5, 71, 4, "minecraft:chest[facing=north]"),
+        ],
+        None,
+        None,
+    );
+    // Chunk (2, 2): underground bunker ONLY at y=20 (below y=70 surface).
+    patch_chunk(
+        &dir,
+        2,
+        2,
+        &[
+            (4, 20, 4, "minecraft:oak_planks"),
+            (5, 20, 4, "minecraft:chest[facing=east]"),
+        ],
+        None,
+        None,
+    );
+
+    // Default ReadOnlyMode::ManMade marks both (1, 1) and (2, 2), leaving natural chunks editable.
+    let (w_mm, s_mm) = import_minecraft(&dir, &ImportOptions::default()).unwrap();
+    let d_mm = w_mm.dimension(DimensionKind::Overworld).unwrap();
+    assert_eq!(s_mm.read_only_chunks, 2);
+    assert!(d_mm.is_chunk_read_only(1, 1));
+    assert!(d_mm.is_chunk_read_only(2, 2));
+    assert!(!d_mm.is_chunk_read_only(0, 0));
+    assert!(!d_mm.is_chunk_read_only(3, 3));
+
+    // ReadOnlyMode::ManMadeAboveGround marks ONLY (1, 1), NOT the underground-only bunker in (2, 2).
+    let (w_ag, s_ag) = import_minecraft(
+        &dir,
+        &ImportOptions {
+            read_only: ReadOnlyMode::ManMadeAboveGround,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let d_ag = w_ag.dimension(DimensionKind::Overworld).unwrap();
+    assert_eq!(s_ag.read_only_chunks, 1);
+    assert!(d_ag.is_chunk_read_only(1, 1));
+    assert!(!d_ag.is_chunk_read_only(2, 2));
+    assert!(!d_ag.is_chunk_read_only(0, 0));
+
+    // ReadOnlyMode::None leaves everything editable.
+    let (w_none, s_none) = import_minecraft(
+        &dir,
+        &ImportOptions {
+            read_only: ReadOnlyMode::None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(s_none.read_only_chunks, 0);
+    assert!(!w_none
+        .dimension(DimensionKind::Overworld)
+        .unwrap()
+        .is_chunk_read_only(1, 1));
+
+    // ReadOnlyMode::All marks every chunk.
+    let (w_all, s_all) = import_minecraft(
+        &dir,
+        &ImportOptions {
+            read_only: ReadOnlyMode::All,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(s_all.read_only_chunks, 64);
+    assert!(w_all
+        .dimension(DimensionKind::Overworld)
+        .unwrap()
+        .is_chunk_read_only(0, 0));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn non_destructive_merge_preserves_readonly_underground_and_shifts_structures() {
+    let mut dim = generate(&GenerateOptions {
+        width_tiles: 1,
+        length_tiles: 1,
+        hilliness: 0.0,
+        base_height: 70.0,
+        water_level: -64,
+        terrain: Terrain::BareGrass,
+        seed: 55,
+        ..Default::default()
+    })
+    .unwrap();
+    dim.resources_level = 0;
+
+    let world = World::new("MergeTest", 55, dim);
+    let dir = temp_dir("merge-nondestructive");
+    export(&world, &dir, &ExportOptions::default()).unwrap();
+
+    // Add custom Player + GameRules tags to level.dat to verify merge preserves them.
+    let (root_name, mut level_nbt) = groundwork_nbt::read_file(dir.join("level.dat")).unwrap();
+    if let Some(Tag::Compound(data)) = level_nbt.get_mut("Data") {
+        data.insert(
+            "Player".into(),
+            Tag::Compound(groundwork_nbt::compound! {
+                "Health" => 20.0f32,
+                "XpLevel" => 42i32,
+            }),
+        );
+        data.insert(
+            "GameRules".into(),
+            Tag::Compound(groundwork_nbt::compound! {
+                "keepInventory" => "true",
+            }),
+        );
+    }
+    groundwork_nbt::write_file(
+        dir.join("level.dat"),
+        &root_name,
+        &level_nbt,
+        groundwork_nbt::Compression::Gzip,
+    )
+    .unwrap();
+
+    // Chunk (0, 0): will be marked ReadOnly. Place house blocks + custom InhabitedTime.
+    patch_chunk(
+        &dir,
+        0,
+        0,
+        &[
+            (4, 71, 4, "minecraft:oak_planks"),
+            (4, 72, 4, "minecraft:chest[facing=south]"),
+        ],
+        None,
+        Some(9999),
+    );
+
+    // Chunk (1, 0) (world x = 16..32, z = 0..16):
+    // - Underground basement at y=20 with diamond_block & chest (+ block entity)
+    // - Above-ground structure at y=71..72 with stairs (properties) & chest (+ block entity)
+    // - Existing tree log at (10, 71, 10)
+    patch_chunk(
+        &dir,
+        1,
+        0,
+        &[
+            (5, 20, 5, "minecraft:diamond_block"),
+            (6, 20, 5, "minecraft:chest[facing=west]"),
+            (
+                5,
+                71,
+                5,
+                "minecraft:oak_stairs[facing=east,half=top,waterlogged=false]",
+            ),
+            (5, 72, 5, "minecraft:chest[facing=north]"),
+            (10, 71, 10, "minecraft:oak_log[axis=y]"),
+        ],
+        Some(vec![
+            groundwork_nbt::compound! {
+                "id" => "minecraft:chest",
+                "x" => 22i32,
+                "y" => 20i32,
+                "z" => 5i32,
+                "CustomName" => "Basement",
+            },
+            groundwork_nbt::compound! {
+                "id" => "minecraft:chest",
+                "x" => 21i32,
+                "y" => 72i32,
+                "z" => 5i32,
+                "CustomName" => "SurfaceLoot",
+            },
+        ]),
+        Some(4242),
+    );
+
+    // Import with ReadOnlyMode::None so we control ReadOnly explicitly.
+    let (mut imported, _) = import_minecraft(
+        &dir,
+        &ImportOptions {
+            read_only: ReadOnlyMode::None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let idim = imported.dimension_mut(DimensionKind::Overworld).unwrap();
+    // Mark chunk (0, 0) read-only, then paint over BOTH (0, 0) and (1, 0).
+    idim.mark_chunk_read_only(0, 0, true);
+    for z in 0..16 {
+        for x in 0..16 {
+            idim.set_height_at(x, z, 95.0);
+            idim.set_terrain_at(x, z, Terrain::Sand);
+        }
+    }
+    let desert = biomes::find("desert").unwrap();
+    for z in 0..16 {
+        for x in 16..32 {
+            idim.set_height_at(x, z, 80.0);
+            idim.set_terrain_at(x, z, Terrain::RedSand);
+            idim.set_layer_value_at(layers::BIOME, x, z, desert);
+        }
+    }
+    // Add a new tile (1, 0) whose 64 chunks do not yet exist in r.0.0.mca.
+    let new_tile = idim.ensure_tile(1, 0);
+    for ty in 0..TILE_SIZE {
+        for tx in 0..TILE_SIZE {
+            new_tile.set_height(tx, ty, 66.0);
+            new_tile.set_terrain(tx, ty, Terrain::Stone);
+        }
+    }
+    imported.spawn = (21, 5);
+
+    let stats = merge_minecraft(&imported, &dir, &MergeOptions::default()).unwrap();
+    assert_eq!(stats.chunks_skipped_readonly, 1);
+    assert_eq!(stats.chunks_merged, 63);
+    assert_eq!(stats.chunks_added, 64);
+    assert_eq!(stats.chunks_replaced, 0);
+
+    // Verify automatic backup was created with level.dat and region file.
+    let backup_dir = stats.backup_dir.as_ref().expect("backup_dir must be set");
+    assert!(backup_dir.join("level.dat").is_file());
+    assert!(backup_dir.join("region").join("r.0.0.mca").is_file());
+
+    let mut region =
+        groundwork_anvil::RegionFile::open_read_only(dir.join("region").join("r.0.0.mca")).unwrap();
+
+    // ReadOnly chunk (0, 0) is 100% untouched despite painting height=95/Sand over it.
+    let c0 = region.read_chunk(0, 0).unwrap().unwrap();
+    assert_eq!(block_at(&c0, 4, 70, 4), "minecraft:grass_block");
+    assert_eq!(block_at(&c0, 4, 71, 4), "minecraft:oak_planks");
+    assert_eq!(block_at(&c0, 4, 72, 4), "minecraft:chest");
+    assert_eq!(block_at(&c0, 4, 95, 4), "minecraft:air");
+    assert_eq!(c0["InhabitedTime"], Tag::Long(9999));
+
+    // Merged chunk (1, 0): raised by dy = +10 (70 -> 80) with RedSand & desert biome.
+    let c1 = region.read_chunk(1, 0).unwrap().unwrap();
+    assert_eq!(c1["isLightOn"], Tag::Byte(0));
+    assert_eq!(c1["InhabitedTime"], Tag::Long(4242));
+    assert_eq!(block_at(&c1, 5, 80, 5), "minecraft:red_sand");
+    // Underground basement preserved untouched at y=20!
+    assert_eq!(block_at(&c1, 5, 20, 5), "minecraft:diamond_block");
+    let (ug_chest, ug_props) = block_state_at(&c1, 6, 20, 5);
+    assert_eq!(ug_chest, "minecraft:chest");
+    assert_eq!(ug_props.get("facing").map(String::as_str), Some("west"));
+
+    // Above-ground stairs & chest shifted +10 (71 -> 81, 72 -> 82) with properties intact!
+    let (stair_name, stair_props) = block_state_at(&c1, 5, 81, 5);
+    assert_eq!(stair_name, "minecraft:oak_stairs");
+    assert_eq!(stair_props.get("facing").map(String::as_str), Some("east"));
+    assert_eq!(stair_props.get("half").map(String::as_str), Some("top"));
+    assert_eq!(
+        stair_props.get("waterlogged").map(String::as_str),
+        Some("false")
+    );
+    let (surf_chest, surf_props) = block_state_at(&c1, 5, 82, 5);
+    assert_eq!(surf_chest, "minecraft:chest");
+    assert_eq!(surf_props.get("facing").map(String::as_str), Some("north"));
+
+    // Natural tree log shifted +10 (71 -> 81).
+    let (log_name, log_props) = block_state_at(&c1, 10, 81, 10);
+    assert_eq!(log_name, "minecraft:oak_log");
+    assert_eq!(log_props.get("axis").map(String::as_str), Some("y"));
+
+    // Block entities: underground stayed at y=20, surface shifted from y=72 to y=82!
+    let bes = c1["block_entities"].as_list().unwrap();
+    assert_eq!(bes.items.len(), 2);
+    let find_be = |name: &str| {
+        bes.items
+            .iter()
+            .map(|t| t.as_compound().unwrap())
+            .find(|be| be["CustomName"].as_str() == Some(name))
+            .unwrap()
+    };
+    assert_eq!(find_be("Basement")["y"], Tag::Int(20));
+    assert_eq!(find_be("SurfaceLoot")["y"], Tag::Int(82));
+
+    // Newly added chunk (8, 0) from tile (1, 0) exists with stone at y=66.
+    let c_new = region.read_chunk(8, 0).unwrap().unwrap();
+    assert_eq!(block_at(&c_new, 0, 66, 0), "minecraft:stone");
+
+    // level.dat updated spawn while preserving Player & GameRules.
+    let (_, merged_level) = groundwork_nbt::read_file(dir.join("level.dat")).unwrap();
+    let data = merged_level["Data"].as_compound().unwrap();
+    assert_eq!(data["SpawnX"], Tag::Int(21));
+    assert_eq!(data["SpawnY"], Tag::Int(81));
+    assert_eq!(data["SpawnZ"], Tag::Int(5));
+    assert_eq!(
+        data["Player"].as_compound().unwrap()["XpLevel"],
+        Tag::Int(42)
+    );
+    assert_eq!(
+        data["GameRules"].as_compound().unwrap()["keepInventory"].as_str(),
+        Some("true")
+    );
+
+    std::fs::remove_dir_all(backup_dir).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn merge_replace_chunks_and_clear_above_ground_options() {
+    let mut dim = generate(&GenerateOptions {
+        width_tiles: 1,
+        length_tiles: 1,
+        hilliness: 0.0,
+        base_height: 70.0,
+        water_level: -64,
+        terrain: Terrain::BareGrass,
+        seed: 88,
+        ..Default::default()
+    })
+    .unwrap();
+    dim.resources_level = 0;
+
+    let world = World::new("MergeOptionsTest", 88, dim);
+    let dir = temp_dir("merge-options");
+    export(&world, &dir, &ExportOptions::default()).unwrap();
+
+    // Populate chunk (0, 0) (to be marked read-only) and chunk (1, 0) (to be merged/replaced).
+    patch_chunk(
+        &dir,
+        0,
+        0,
+        &[(2, 71, 2, "minecraft:oak_planks")],
+        None,
+        None,
+    );
+    patch_chunk(
+        &dir,
+        1,
+        0,
+        &[
+            (3, 20, 3, "minecraft:diamond_block"),
+            (3, 71, 3, "minecraft:oak_planks"),
+            (3, 72, 3, "minecraft:chest[facing=north]"),
+            (8, 71, 8, "minecraft:oak_log[axis=y]"),
+        ],
+        Some(vec![
+            groundwork_nbt::compound! {
+                "id" => "minecraft:chest",
+                "x" => 19i32,
+                "y" => 72i32,
+                "z" => 3i32,
+            },
+            groundwork_nbt::compound! {
+                "id" => "minecraft:chest",
+                "x" => 19i32,
+                "y" => 20i32,
+                "z" => 4i32,
+            },
+        ]),
+        None,
+    );
+
+    let (mut imported, _) = import_minecraft(
+        &dir,
+        &ImportOptions {
+            read_only: ReadOnlyMode::None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let idim = imported.dimension_mut(DimensionKind::Overworld).unwrap();
+    idim.mark_chunk_read_only(0, 0, true);
+    for z in 0..16 {
+        for x in 16..32 {
+            idim.set_height_at(x, z, 75.0);
+            idim.set_terrain_at(x, z, Terrain::Sand);
+        }
+    }
+
+    // 1. Merge with clear_man_made_above_ground + clear_trees (backup: false).
+    let stats1 = merge_minecraft(
+        &imported,
+        &dir,
+        &MergeOptions {
+            clear_man_made_above_ground: true,
+            clear_trees: true,
+            backup: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(stats1.backup_dir.is_none());
+    assert_eq!(stats1.chunks_skipped_readonly, 1);
+    assert_eq!(stats1.chunks_merged, 63);
+
+    {
+        let mut region =
+            groundwork_anvil::RegionFile::open_read_only(dir.join("region").join("r.0.0.mca"))
+                .unwrap();
+        let c1 = region.read_chunk(1, 0).unwrap().unwrap();
+        // Surface is Sand at 75; above-ground planks, chest, and log were cleared.
+        assert_eq!(block_at(&c1, 3, 75, 3), "minecraft:sand");
+        assert_eq!(block_at(&c1, 3, 76, 3), "minecraft:air");
+        assert_eq!(block_at(&c1, 3, 77, 3), "minecraft:air");
+        assert_eq!(block_at(&c1, 8, 76, 8), "minecraft:air");
+        // Underground diamond_block and underground block_entity survived.
+        assert_eq!(block_at(&c1, 3, 20, 3), "minecraft:diamond_block");
+        let bes = c1["block_entities"].as_list().unwrap();
+        assert_eq!(bes.items.len(), 1);
+        assert_eq!(bes.items[0].as_compound().unwrap()["y"], Tag::Int(20));
+    }
+
+    // 2. Merge with replace_chunks: true completely regenerates non-read-only chunks
+    //    (wiping underground diamond_block) while still skipping ReadOnly chunk (0, 0).
+    let stats2 = merge_minecraft(
+        &imported,
+        &dir,
+        &MergeOptions {
+            replace_chunks: true,
+            backup: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stats2.chunks_skipped_readonly, 1);
+    assert_eq!(stats2.chunks_replaced, 63);
+    assert_eq!(stats2.chunks_merged, 0);
+
+    {
+        let mut region =
+            groundwork_anvil::RegionFile::open_read_only(dir.join("region").join("r.0.0.mca"))
+                .unwrap();
+        // ReadOnly chunk (0, 0) is still untouched.
+        let c0 = region.read_chunk(0, 0).unwrap().unwrap();
+        assert_eq!(block_at(&c0, 2, 71, 2), "minecraft:oak_planks");
+        // Replaced chunk (1, 0) has fresh stone at y=20 and empty block_entities.
+        let c1 = region.read_chunk(1, 0).unwrap().unwrap();
+        assert_eq!(block_at(&c1, 3, 20, 3), "minecraft:stone");
+        assert!(c1["block_entities"].as_list().unwrap().items.is_empty());
+    }
+
+    // 3. Error cases: missing level.dat and missing region files.
+    let empty_dir = temp_dir("empty-save");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    assert!(matches!(
+        import_minecraft(&empty_dir, &ImportOptions::default()),
+        Err(ImportError::MissingLevelDat(_))
+    ));
+    assert!(matches!(
+        merge_minecraft(&imported, &empty_dir, &MergeOptions::default()),
+        Err(MergeError::MissingLevelDat(_))
+    ));
+    std::fs::copy(dir.join("level.dat"), empty_dir.join("level.dat")).unwrap();
+    assert!(matches!(
+        import_minecraft(&empty_dir, &ImportOptions::default()),
+        Err(ImportError::NoRegionFiles(_))
+    ));
+
+    std::fs::remove_dir_all(&empty_dir).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}

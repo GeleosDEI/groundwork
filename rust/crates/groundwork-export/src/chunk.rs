@@ -94,7 +94,7 @@ pub(crate) struct Blocks {
 }
 
 impl Blocks {
-    fn new(min_y: i32, max_y: i32) -> Self {
+    pub(crate) fn new(min_y: i32, max_y: i32) -> Self {
         let air = BlockSpec::parse(AIR);
         let mut index = HashMap::new();
         index.insert(AIR.to_owned(), 0);
@@ -105,6 +105,18 @@ impl Blocks {
             min_y,
             data: vec![0; ((max_y - min_y) * 256) as usize],
         }
+    }
+
+    pub(crate) fn palette_len(&self) -> usize {
+        self.palette.len()
+    }
+
+    pub(crate) fn data(&self) -> &[u16] {
+        &self.data
+    }
+
+    pub(crate) fn data_mut(&mut self) -> &mut [u16] {
+        &mut self.data
     }
 
     /// Interns a block state string (e.g. `"minecraft:oak_log[axis=y]"`) into
@@ -180,8 +192,16 @@ impl Blocks {
     }
 }
 
+/// Intermediate generated chunk data before Anvil section serialization.
+pub(crate) struct BuiltChunk {
+    pub blocks: Blocks,
+    pub column_biomes: [[u8; 4]; 4],
+    pub surface_heights: [[i32; 16]; 16],
+    pub is_void: [[bool; 16]; 16],
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn build(
+pub(crate) fn build_blocks(
     dim: &Dimension,
     tile: &Tile,
     chunk_x: i32,
@@ -190,13 +210,14 @@ pub fn build(
     max_y: i32,
     ctx: &Context,
     warnings: &Mutex<Vec<String>>,
-) -> Compound {
+) -> BuiltChunk {
     let mut blocks = Blocks::new(min_y, max_y);
     let mut columns = crate::underground::Columns {
         rock_top: [[min_y - 1; 16]; 16],
         height: [[min_y; 16]; 16],
     };
     let mut column_biomes = [[0u8; 4]; 4];
+    let mut is_void = [[false; 16]; 16];
     let mut problems = BTreeSet::new();
     let deepslate_transition = dim.subsurface_block == STONE;
 
@@ -233,6 +254,7 @@ pub fn build(
                 );
             }
             if tile.layer_value(layers::VOID, tx, ty) == 1 {
+                is_void[lz as usize][lx as usize] = true;
                 continue;
             }
 
@@ -367,14 +389,34 @@ pub fn build(
         warnings.lock().unwrap().extend(problems);
     }
 
-    let biome_tag = biome_container(&column_biomes);
+    BuiltChunk {
+        blocks,
+        column_biomes,
+        surface_heights: columns.height,
+        is_void,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build(
+    dim: &Dimension,
+    tile: &Tile,
+    chunk_x: i32,
+    chunk_z: i32,
+    min_y: i32,
+    max_y: i32,
+    ctx: &Context,
+    warnings: &Mutex<Vec<String>>,
+) -> Compound {
+    let built = build_blocks(dim, tile, chunk_x, chunk_z, min_y, max_y, ctx, warnings);
+    let biome_tag = biome_container(&built.column_biomes);
     let mut sections = Vec::new();
     for sy in min_y.div_euclid(16)..=(max_y - 1).div_euclid(16) {
         let start = ((sy * 16 - min_y) * 256) as usize;
-        let indices = &blocks.data[start..start + 4096];
+        let indices = &built.blocks.data()[start..start + 4096];
         sections.push(compound! {
             "Y" => sy as i8,
-            "block_states" => block_container(&blocks, indices),
+            "block_states" => block_container(&built.blocks, indices),
             "biomes" => biome_tag.clone(),
         });
     }
@@ -476,7 +518,7 @@ pub(crate) fn block_state(id: &str) -> Compound {
     block_state_from_spec(&BlockSpec::parse(id))
 }
 
-fn bits_for(len: usize) -> u32 {
+pub(crate) fn bits_for(len: usize) -> u32 {
     if len <= 1 {
         0
     } else {
@@ -485,7 +527,7 @@ fn bits_for(len: usize) -> u32 {
 }
 
 /// Packs values into longs without spanning, as Minecraft 1.16+ expects.
-fn pack(values: impl ExactSizeIterator<Item = u16>, bits: u32) -> Vec<i64> {
+pub(crate) fn pack(values: impl ExactSizeIterator<Item = u16>, bits: u32) -> Vec<i64> {
     let per_long = (64 / bits) as usize;
     let mut out = vec![0u64; values.len().div_ceil(per_long)];
     for (i, v) in values.enumerate() {
@@ -494,7 +536,7 @@ fn pack(values: impl ExactSizeIterator<Item = u16>, bits: u32) -> Vec<i64> {
     out.into_iter().map(|v| v as i64).collect()
 }
 
-fn block_container(blocks: &Blocks, indices: &[u16]) -> Compound {
+pub(crate) fn block_container(blocks: &Blocks, indices: &[u16]) -> Compound {
     // Section-local palette in order of first appearance.
     let mut local: Vec<u16> = Vec::new();
     let mut remap = std::collections::HashMap::new();
@@ -526,7 +568,7 @@ fn block_container(blocks: &Blocks, indices: &[u16]) -> Compound {
 
 /// Biomes are 4×4×4 cells; the Rust model has one biome per column, so all
 /// four vertical cells of a section share it.
-fn biome_container(columns: &[[u8; 4]; 4]) -> Compound {
+pub(crate) fn biome_container(columns: &[[u8; 4]; 4]) -> Compound {
     let mut palette: Vec<u8> = Vec::new();
     let mut cells = Vec::with_capacity(64);
     for _y in 0..4 {
