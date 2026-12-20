@@ -36,6 +36,7 @@ pub enum Icon {
     ShapeRound,
     ShapeSquare,
     ShapeOrganic,
+    ShapeCustom,
     // Layers
     Frost,
     Void,
@@ -53,6 +54,8 @@ pub enum Icon {
     Pin,
     Height,
     HeightMap,
+    Filter,
+    Reload,
     // Presets & export borders
     PresetIslands,
     PresetContinent,
@@ -310,6 +313,48 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_filled(p(0.52, 0.42), s * 0.23, color);
             painter.circle_filled(p(0.68, 0.56), s * 0.19, color);
             painter.circle_filled(p(0.50, 0.62), s * 0.19, color);
+        }
+
+        Icon::ShapeCustom => {
+            // Framed bitmap stamp: outer square with inner mountain silhouette.
+            let frame = Rect::from_min_max(p(0.14, 0.14), p(0.86, 0.86));
+            painter.rect_stroke(frame, Rounding::same(2.0), thin);
+            let peak = vec![p(0.24, 0.76), p(0.46, 0.36), p(0.68, 0.76)];
+            painter.add(Shape::convex_polygon(peak, color, Stroke::NONE));
+            painter.circle_filled(p(0.68, 0.34), s * 0.08, color);
+        }
+
+        Icon::Filter => {
+            // Funnel silhouette for brush mask / filter.
+            painter.add(Shape::line(
+                vec![
+                    p(0.14, 0.20),
+                    p(0.86, 0.20),
+                    p(0.58, 0.52),
+                    p(0.58, 0.82),
+                    p(0.42, 0.74),
+                    p(0.42, 0.52),
+                    p(0.14, 0.20),
+                ],
+                thin,
+            ));
+        }
+
+        Icon::Reload => {
+            // Circular refresh arrow.
+            let c = p(0.50, 0.50);
+            let r = s * 0.34;
+            let pts: Vec<Pos2> = (0..=12)
+                .map(|i| {
+                    let a = -0.35 + (i as f32 / 12.0) * (std::f32::consts::TAU * 0.78);
+                    pos2(c.x + r * a.cos(), c.y + r * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(pts, thin));
+            painter.add(Shape::line(
+                vec![p(0.66, 0.14), p(0.84, 0.26), p(0.70, 0.42)],
+                thin,
+            ));
         }
 
         Icon::Frost => {

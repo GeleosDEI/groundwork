@@ -5,7 +5,10 @@ use groundwork_core::erosion::{self, ErosionOptions};
 use groundwork_core::layers::DataSize;
 use groundwork_core::noise::splitmix64;
 use groundwork_core::ops::{self, Falloff, Shape};
-use groundwork_core::{biomes, layers, Dimension, Terrain};
+use groundwork_core::{
+    biomes, layers, BrushFilter, CustomBrush, Dimension, MaterialTarget, Terrain,
+};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -86,6 +89,116 @@ pub enum BrushShape {
     Square,
     /// Round with a ragged, natural outline.
     Organic,
+    /// Custom greyscale bitmap brush loaded from a PNG.
+    Custom,
+}
+
+/// UI-friendly brush filter state so numeric values and material selections
+/// persist while individual constraints are toggled on and off.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrushFilterState {
+    pub elevation: i32,
+    pub above_elevation: bool,
+    pub below_elevation: bool,
+    pub slope_deg: f32,
+    pub above_slope: bool,
+    pub below_slope: bool,
+    pub only_on_enabled: bool,
+    pub only_on_target: MaterialTarget,
+    pub except_on_enabled: bool,
+    pub except_on_target: MaterialTarget,
+}
+
+impl Default for BrushFilterState {
+    fn default() -> Self {
+        BrushFilterState {
+            elevation: 62,
+            above_elevation: false,
+            below_elevation: false,
+            slope_deg: 45.0,
+            above_slope: false,
+            below_slope: false,
+            only_on_enabled: false,
+            only_on_target: MaterialTarget::DryLand,
+            except_on_enabled: false,
+            except_on_target: MaterialTarget::Water,
+        }
+    }
+}
+
+impl BrushFilterState {
+    /// Enables or disables the `>= elevation` check, clearing `below_elevation`
+    /// when turned on so the two remain mutually exclusive.
+    pub fn set_above_elevation(&mut self, enabled: bool) {
+        self.above_elevation = enabled;
+        if enabled {
+            self.below_elevation = false;
+        }
+    }
+
+    /// Enables or disables the `<= elevation` check, clearing `above_elevation`
+    /// when turned on so the two remain mutually exclusive.
+    pub fn set_below_elevation(&mut self, enabled: bool) {
+        self.below_elevation = enabled;
+        if enabled {
+            self.above_elevation = false;
+        }
+    }
+
+    /// Enables or disables the `>= slope_deg` check, clearing `below_slope`
+    /// when turned on so the two remain mutually exclusive.
+    pub fn set_above_slope(&mut self, enabled: bool) {
+        self.above_slope = enabled;
+        if enabled {
+            self.below_slope = false;
+        }
+    }
+
+    /// Enables or disables the `<= slope_deg` check, clearing `above_slope`
+    /// when turned on so the two remain mutually exclusive.
+    pub fn set_below_slope(&mut self, enabled: bool) {
+        self.below_slope = enabled;
+        if enabled {
+            self.above_slope = false;
+        }
+    }
+
+    /// Converts UI state into a core [`BrushFilter`].
+    pub fn to_filter(&self) -> BrushFilter {
+        let slope = self.slope_deg.clamp(0.0, 89.0);
+        BrushFilter {
+            at_or_above: self.above_elevation.then_some(self.elevation),
+            at_or_below: (!self.above_elevation && self.below_elevation).then_some(self.elevation),
+            above_slope_deg: self.above_slope.then_some(slope),
+            below_slope_deg: (!self.above_slope && self.below_slope).then_some(slope),
+            only_on: self.only_on_enabled.then_some(self.only_on_target),
+            except_on: self.except_on_enabled.then_some(self.except_on_target),
+        }
+    }
+
+    /// Returns `true` when at least one filter constraint is active.
+    pub fn is_active(&self) -> bool {
+        !self.to_filter().is_empty()
+    }
+
+    /// Counts active filter constraint groups (0..=4) for UI badge display.
+    pub fn active_count(&self) -> usize {
+        let f = self.to_filter();
+        usize::from(f.at_or_above.is_some() || f.at_or_below.is_some())
+            + usize::from(f.above_slope_deg.is_some() || f.below_slope_deg.is_some())
+            + usize::from(f.only_on.is_some())
+            + usize::from(f.except_on.is_some())
+    }
+
+    /// Disables all active filter toggles while preserving configured values.
+    pub fn reset(&mut self) {
+        self.above_elevation = false;
+        self.below_elevation = false;
+        self.above_slope = false;
+        self.below_slope = false;
+        self.only_on_enabled = false;
+        self.except_on_enabled = false;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +207,12 @@ pub struct Brush {
     pub strength: f32,
     pub falloff: Falloff,
     pub shape: BrushShape,
+    /// Selected custom bitmap brush (active when `shape == BrushShape::Custom`).
+    pub custom: Option<Arc<CustomBrush>>,
+    /// Clockwise rotation in degrees (`0.0..=360.0`) for custom brushes.
+    pub rotation_deg: f32,
+    /// Per-column mask / filter constraints applied to all brush tools.
+    pub filter: BrushFilterState,
 }
 
 impl Default for Brush {
@@ -103,13 +222,18 @@ impl Default for Brush {
             strength: 0.5,
             falloff: Falloff::Smooth,
             shape: BrushShape::Round,
+            custom: None,
+            rotation_deg: 0.0,
+            filter: BrushFilterState::default(),
         }
     }
 }
 
 impl Brush {
-    pub fn shape(&self, x: i32, y: i32) -> Shape {
-        match self.shape {
+    /// Builds the core [`Shape`] centred at `(x, y)`, or `None` when `Custom`
+    /// is selected without a loaded bitmap brush.
+    pub fn shape(&self, x: i32, y: i32) -> Option<Shape> {
+        Some(match self.shape {
             BrushShape::Round => Shape::Circle {
                 x,
                 y,
@@ -128,6 +252,25 @@ impl Brush {
                 radius: self.radius,
                 seed: 0x6f72_6761_6e69,
             },
+            BrushShape::Custom => Shape::Custom {
+                x,
+                y,
+                radius: self.radius,
+                rotation_deg: self.rotation_deg,
+                brush: Arc::clone(self.custom.as_ref()?),
+            },
+        })
+    }
+
+    /// Half-extent in blocks covering all columns this brush can modify.
+    fn reach(&self) -> i32 {
+        match self.shape {
+            BrushShape::Organic => (self.radius * 1.45).ceil() as i32 + 2,
+            BrushShape::Custom => {
+                let (sin, cos) = self.rotation_deg.to_radians().sin_cos();
+                (self.radius * (cos.abs() + sin.abs())).ceil() as i32 + 2
+            }
+            BrushShape::Round | BrushShape::Square => self.radius.ceil() as i32 + 2,
         }
     }
 }
@@ -190,8 +333,9 @@ pub fn apply(
     paint: &PaintSettings,
     stroke: &mut StrokeState,
 ) -> Option<(i32, i32, i32, i32)> {
-    let shape = brush.shape(x, y);
-    let r = brush.radius.ceil() as i32 + 2;
+    let shape = brush.shape(x, y)?;
+    let filter = brush.filter.to_filter();
+    let r = brush.reach();
     let area = Some((x - r, y - r, x + r, y + r));
     match tool {
         Tool::Raise | Tool::Lower => {
@@ -202,7 +346,8 @@ pub fn apply(
             };
             // Up to 60 blocks per second at full strength.
             let amount = sign * brush.strength.powi(2) * 60.0 * dt;
-            (ops::raise_lower(dim, shape, brush.falloff, amount) > 0).then_some(())?;
+            (ops::raise_lower_filtered(dim, &shape, brush.falloff, amount, &filter) > 0)
+                .then_some(())?;
             area
         }
         Tool::Flatten => {
@@ -214,12 +359,8 @@ pub fn apply(
                     t
                 }
             };
-            let rate = (brush.strength * 8.0 * dt).min(1.0);
-            shape.for_each(brush.falloff, |cx, cy, s| {
-                if let Some(h) = dim.height_at(cx, cy) {
-                    dim.set_height_at(cx, cy, h + (target - h) * (s * rate).min(1.0));
-                }
-            });
+            (ops::flatten_filtered(dim, &shape, brush.falloff, Some(target), &filter) > 0)
+                .then_some(())?;
             area
         }
         Tool::Smooth => {
@@ -227,7 +368,7 @@ pub fn apply(
             let mut changed = false;
             while stroke.smooth_budget >= 1.0 {
                 stroke.smooth_budget -= 1.0;
-                changed |= ops::smooth(dim, shape, brush.falloff, 1) > 0;
+                changed |= ops::smooth_filtered(dim, &shape, brush.falloff, 1, &filter) > 0;
             }
             changed.then_some(())?;
             area
@@ -242,13 +383,15 @@ pub fn apply(
                 ),
                 threads: None,
             };
-            (erosion::erode_shape(dim, shape, brush.falloff, &opts) > 0).then_some(())?;
-            // The organic brush reaches further than its nominal radius.
-            let r = (brush.radius * 1.45).ceil() as i32 + 6;
+            (erosion::erode_shape_filtered(dim, &shape, brush.falloff, &opts, &filter) > 0)
+                .then_some(())?;
+            // Account for organic/rotated reach plus droplet travel margin.
+            let r = r.max((brush.radius * 1.45).ceil() as i32) + 6;
             Some((x - r, y - r, x + r, y + r))
         }
         Tool::Terrain => {
-            (ops::paint_terrain(dim, shape, brush.falloff, paint.terrain) > 0).then_some(())?;
+            (ops::paint_terrain_filtered(dim, &shape, brush.falloff, paint.terrain, &filter) > 0)
+                .then_some(())?;
             area
         }
         Tool::Layer => {
@@ -267,7 +410,8 @@ pub fn apply(
             } else {
                 brush.falloff
             };
-            (ops::paint_layer(dim, shape, falloff, layer, value) > 0).then_some(())?;
+            (ops::paint_layer_filtered(dim, &shape, falloff, layer, value, &filter) > 0)
+                .then_some(())?;
             area
         }
         Tool::Water | Tool::Spawn => None,
@@ -312,5 +456,158 @@ mod tests {
         );
         assert!(area.is_some(), "the stroke reported no change");
         assert_eq!(column_biome(&dim, 64, 64), Some(cherry));
+    }
+
+    #[test]
+    fn filter_state_height_is_mutually_exclusive_and_persists_value() {
+        let mut state = BrushFilterState {
+            elevation: 84,
+            ..Default::default()
+        };
+        assert_eq!(state.to_filter(), BrushFilter::default());
+        assert!(!state.is_active());
+        assert_eq!(state.active_count(), 0);
+
+        state.set_above_elevation(true);
+        assert!(state.above_elevation);
+        assert!(!state.below_elevation);
+        assert_eq!(state.to_filter().at_or_above, Some(84));
+        assert_eq!(state.to_filter().at_or_below, None);
+        assert_eq!(state.active_count(), 1);
+
+        // Checking Below unchecks Above while keeping elevation = 84.
+        state.set_below_elevation(true);
+        assert!(!state.above_elevation);
+        assert!(state.below_elevation);
+        assert_eq!(state.elevation, 84);
+        assert_eq!(state.to_filter().at_or_above, None);
+        assert_eq!(state.to_filter().at_or_below, Some(84));
+
+        // Unchecking Below disables height filtering while keeping elevation = 84.
+        state.set_below_elevation(false);
+        assert!(!state.above_elevation);
+        assert!(!state.below_elevation);
+        assert_eq!(state.elevation, 84);
+        assert!(state.to_filter().is_empty());
+    }
+
+    #[test]
+    fn filter_state_slope_is_mutually_exclusive_and_clamped() {
+        let mut state = BrushFilterState {
+            slope_deg: 35.5,
+            ..Default::default()
+        };
+        state.set_above_slope(true);
+        assert_eq!(state.to_filter().above_slope_deg, Some(35.5));
+        assert_eq!(state.to_filter().below_slope_deg, None);
+
+        state.set_below_slope(true);
+        assert!(!state.above_slope);
+        assert!(state.below_slope);
+        assert_eq!(state.to_filter().above_slope_deg, None);
+        assert_eq!(state.to_filter().below_slope_deg, Some(35.5));
+
+        state.slope_deg = 120.0;
+        assert_eq!(state.to_filter().below_slope_deg, Some(89.0));
+
+        state.set_below_slope(false);
+        assert!(state.to_filter().is_empty());
+    }
+
+    #[test]
+    fn filter_state_only_on_and_except_on_are_independent() {
+        let mut state = BrushFilterState {
+            only_on_enabled: true,
+            only_on_target: MaterialTarget::DryLand,
+            except_on_enabled: true,
+            except_on_target: MaterialTarget::Layer(layers::FROST.id),
+            ..Default::default()
+        };
+        let filter = state.to_filter();
+        assert_eq!(filter.only_on, Some(MaterialTarget::DryLand));
+        assert_eq!(filter.except_on, Some(MaterialTarget::Layer("Frost")));
+        assert!(state.is_active());
+        assert_eq!(state.active_count(), 2);
+
+        // Switching to a specific terrain and resetting disables all toggles while keeping targets.
+        state.only_on_target = MaterialTarget::Terrain(Terrain::Grass);
+        state.set_above_elevation(true);
+        state.set_above_slope(true);
+        assert_eq!(state.active_count(), 4);
+
+        state.reset();
+        assert!(!state.is_active());
+        assert_eq!(state.active_count(), 0);
+        assert!(state.to_filter().is_empty());
+        assert_eq!(
+            state.only_on_target,
+            MaterialTarget::Terrain(Terrain::Grass)
+        );
+        assert_eq!(state.except_on_target, MaterialTarget::Layer("Frost"));
+    }
+
+    #[test]
+    fn filtered_terrain_tool_respects_brush_filter() {
+        let mut dim = Dimension::new(groundwork_core::DimensionKind::Overworld, -64, 320, 1);
+        let tile = dim.ensure_tile(0, 0);
+        for y in 0..groundwork_core::TILE_SIZE {
+            for x in 0..groundwork_core::TILE_SIZE {
+                tile.set_height(x, y, if x < 64 { 50.0 } else { 80.0 });
+                tile.set_water_level(x, y, 40);
+                tile.set_terrain(x, y, Terrain::Grass);
+            }
+        }
+        let mut brush = Brush {
+            radius: 10.0,
+            falloff: Falloff::Constant,
+            ..Default::default()
+        };
+        brush.filter.elevation = 70;
+        brush.filter.set_above_elevation(true);
+
+        let paint = PaintSettings {
+            terrain: Terrain::Sand,
+            ..Default::default()
+        };
+        let mut stroke = StrokeState::default();
+        let area = apply(
+            Tool::Terrain,
+            &mut dim,
+            64,
+            64,
+            0.016,
+            false,
+            &brush,
+            &paint,
+            &mut stroke,
+        );
+        assert!(area.is_some());
+        assert_eq!(dim.terrain_at(60, 64), Some(Terrain::Grass));
+        assert_eq!(dim.terrain_at(68, 64), Some(Terrain::Sand));
+    }
+
+    #[test]
+    fn custom_brush_without_loaded_bitmap_is_noop() {
+        let mut dim = Dimension::new(groundwork_core::DimensionKind::Overworld, -64, 320, 1);
+        dim.ensure_tile(0, 0);
+        let brush = Brush {
+            shape: BrushShape::Custom,
+            custom: None,
+            ..Default::default()
+        };
+        let paint = PaintSettings::default();
+        let mut stroke = StrokeState::default();
+        assert!(apply(
+            Tool::Raise,
+            &mut dim,
+            64,
+            64,
+            0.05,
+            false,
+            &brush,
+            &paint,
+            &mut stroke,
+        )
+        .is_none());
     }
 }

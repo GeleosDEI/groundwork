@@ -57,10 +57,29 @@ impl Default for MapView {
     }
 }
 
+/// Visual outline style for the active brush cursor on the map canvas.
+#[derive(Debug, Clone, Copy)]
+pub enum BrushOutline {
+    Circle,
+    Square,
+    /// Rotated bounding square + orientation tick for custom bitmap brushes.
+    Custom {
+        rotation_deg: f32,
+    },
+}
+
+/// Brush cursor overlay descriptor in world block coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct BrushOverlay {
+    pub x: i32,
+    pub y: i32,
+    pub radius: f32,
+    pub outline: BrushOutline,
+}
+
 pub struct Overlay {
     pub spawn: (i32, i32),
-    /// Brush outline: centre in world blocks, radius in blocks, square?
-    pub brush: Option<(i32, i32, f32, bool)>,
+    pub brush: Option<BrushOverlay>,
 }
 
 impl MapView {
@@ -245,8 +264,8 @@ impl MapView {
         }
 
         self.draw_spawn(painter, rect, overlay.spawn);
-        if let Some((x, y, radius, square)) = overlay.brush {
-            self.draw_brush(painter, rect, x, y, radius, square);
+        if let Some(brush) = overlay.brush {
+            self.draw_brush(painter, rect, brush);
         }
     }
 
@@ -279,22 +298,40 @@ impl MapView {
         );
     }
 
-    fn draw_brush(&self, painter: &Painter, rect: Rect, x: i32, y: i32, radius: f32, square: bool) {
-        let centre = self.world_to_screen(rect, x as f32 + 0.5, y as f32 + 0.5);
-        let r = ((radius + 0.5) * self.zoom).max(3.0);
+    fn draw_brush(&self, painter: &Painter, rect: Rect, brush: BrushOverlay) {
+        let centre = self.world_to_screen(rect, brush.x as f32 + 0.5, brush.y as f32 + 0.5);
+        let r = ((brush.radius + 0.5) * self.zoom).max(3.0);
         for (width, colour) in [
             (3.5f32, Color32::from_black_alpha(160)),
             (1.5f32, Color32::WHITE),
         ] {
             let stroke = Stroke::new(width, colour);
-            if square {
-                painter.rect_stroke(
-                    Rect::from_center_size(centre, Vec2::splat(r * 2.0)),
-                    2.0,
-                    stroke,
-                );
-            } else {
-                painter.circle_stroke(centre, r, stroke);
+            match brush.outline {
+                BrushOutline::Square => {
+                    painter.rect_stroke(
+                        Rect::from_center_size(centre, Vec2::splat(r * 2.0)),
+                        2.0,
+                        stroke,
+                    );
+                }
+                BrushOutline::Circle => {
+                    painter.circle_stroke(centre, r, stroke);
+                }
+                BrushOutline::Custom { rotation_deg } => {
+                    // Matches CustomBrush::sample: positive degrees rotate clockwise on screen.
+                    let (sin, cos) = rotation_deg.to_radians().sin_cos();
+                    let rot = |lx: f32, ly: f32| {
+                        pos2(
+                            centre.x + lx * cos - ly * sin,
+                            centre.y + lx * sin + ly * cos,
+                        )
+                    };
+                    let corners = vec![rot(-r, -r), rot(r, -r), rot(r, r), rot(-r, r)];
+                    painter.add(egui::Shape::closed_line(corners, stroke));
+                    // Direction tick at the brush's top (north) edge.
+                    let tick_len = (r * 0.25).clamp(5.0, 12.0);
+                    painter.line_segment([rot(0.0, -r), rot(0.0, -r - tick_len)], stroke);
+                }
             }
         }
         painter.circle_filled(centre, 1.5, Color32::WHITE);

@@ -5,10 +5,10 @@ use crate::theme;
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Rect, Rounding, Sense, Stroke, Vec2,
 };
-use groundwork_core::layers::{OverlayPattern, OverlayStyle};
+use groundwork_core::layers::{self, OverlayPattern, OverlayStyle};
 use groundwork_core::render::terrain_colour;
 use groundwork_core::terrain::Fidelity;
-use groundwork_core::{biomes, Terrain};
+use groundwork_core::{biomes, MaterialTarget, Terrain};
 
 fn search_box(ui: &mut egui::Ui, filter: &mut String, hint: &str) {
     ui.horizontal(|ui| {
@@ -306,6 +306,297 @@ pub fn segmented_icons<T: PartialEq + Copy>(
             }
         }
     });
+}
+
+/// Built-in paintable layers exposed in the brush filter material picker.
+const FILTER_LAYERS: [(&str, &str, Icon, Color32); 6] = [
+    (
+        layers::FROST.id,
+        "Frost",
+        Icon::Frost,
+        Color32::from_rgb(0x93, 0xc5, 0xfd),
+    ),
+    (layers::VOID.id, "Void", Icon::Void, theme::MUTED),
+    (
+        layers::DECIDUOUS.id,
+        "Deciduous",
+        Icon::Deciduous,
+        Color32::from_rgb(0x4a, 0xde, 0x80),
+    ),
+    (
+        layers::PINE.id,
+        "Pine",
+        Icon::Pine,
+        Color32::from_rgb(0x2d, 0xd4, 0xbf),
+    ),
+    (
+        layers::RESOURCES.id,
+        "Resources",
+        Icon::Ores,
+        Color32::from_rgb(0xff, 0xb4, 0x14),
+    ),
+    (
+        layers::CAVERNS.id,
+        "Caverns",
+        Icon::Caverns,
+        Color32::from_rgb(0xe8, 0x20, 0x76),
+    ),
+];
+
+/// Display label for a [`MaterialTarget`].
+pub fn material_target_label(target: MaterialTarget) -> &'static str {
+    match target {
+        MaterialTarget::DryLand => "Dry land",
+        MaterialTarget::Water => "Water",
+        MaterialTarget::Lava => "Lava",
+        MaterialTarget::Terrain(t) => t.info().name,
+        MaterialTarget::Layer(id) => FILTER_LAYERS
+            .iter()
+            .find(|(lid, _, _, _)| lid.eq_ignore_ascii_case(id))
+            .map_or(id, |(_, name, _, _)| *name),
+    }
+}
+
+enum MaterialVisual {
+    Swatch(Color32),
+    Icon(Icon, Color32),
+}
+
+fn material_visual(target: MaterialTarget) -> MaterialVisual {
+    match target {
+        MaterialTarget::DryLand => MaterialVisual::Icon(Icon::PresetContinent, theme::ACCENT),
+        MaterialTarget::Water => {
+            MaterialVisual::Icon(Icon::Water, Color32::from_rgb(0x38, 0xbd, 0xf8))
+        }
+        MaterialTarget::Lava => {
+            MaterialVisual::Icon(Icon::Lava, Color32::from_rgb(0xfb, 0x92, 0x3c))
+        }
+        MaterialTarget::Terrain(t) => MaterialVisual::Swatch(colour(terrain_colour(t))),
+        MaterialTarget::Layer(id) => FILTER_LAYERS
+            .iter()
+            .find(|(lid, _, _, _)| lid.eq_ignore_ascii_case(id))
+            .map_or(
+                MaterialVisual::Icon(Icon::Layer, theme::MUTED),
+                |(_, _, icon, col)| MaterialVisual::Icon(*icon, *col),
+            ),
+    }
+}
+
+fn paint_material_visual(painter: &egui::Painter, rect: Rect, visual: MaterialVisual) {
+    match visual {
+        MaterialVisual::Swatch(c) => {
+            painter.rect(
+                rect,
+                Rounding::same(3.5),
+                c,
+                Stroke::new(1.0_f32, Color32::from_white_alpha(35)),
+            );
+        }
+        MaterialVisual::Icon(icon, c) => {
+            icons::paint(painter, rect, icon, c);
+        }
+    }
+}
+
+fn material_row(ui: &mut egui::Ui, selected: bool, target: MaterialTarget) -> egui::Response {
+    let label = material_target_label(target);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect(
+            rect,
+            Rounding::same(6.0),
+            theme::ACCENT_DIM,
+            Stroke::new(1.0_f32, theme::ACCENT),
+        );
+    } else if response.hovered() {
+        painter.rect_filled(rect, Rounding::same(6.0), theme::SURFACE_HOVER);
+    }
+    let icon_rect =
+        Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(14.0, 14.0));
+    paint_material_visual(painter, icon_rect, material_visual(target));
+    painter.text(
+        pos2(icon_rect.right() + 7.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        if selected {
+            Color32::WHITE
+        } else {
+            theme::TEXT
+        },
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Compact dropdown trigger + searchable grouped popup for [`MaterialTarget`].
+/// Returns `true` when the user chooses a target.
+pub fn material_target_picker(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    selected: &mut MaterialTarget,
+    search: &mut String,
+) -> bool {
+    let popup_id = ui.make_persistent_id(id_salt);
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let width = ui.available_width().max(110.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let (fill, stroke) = if is_open {
+            (theme::CONTROL_HOVER, Stroke::new(1.0_f32, theme::ACCENT))
+        } else if response.hovered() {
+            (
+                theme::CONTROL_HOVER,
+                Stroke::new(1.0_f32, Color32::from_rgb(0x3a, 0x41, 0x50)),
+            )
+        } else {
+            (theme::CONTROL, Stroke::new(1.0_f32, theme::BORDER))
+        };
+        p.rect(rect, Rounding::same(7.0), fill, stroke);
+
+        let icon_rect =
+            Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(13.0, 13.0));
+        paint_material_visual(p, icon_rect, material_visual(*selected));
+
+        // Clip label so long terrain names never collide with the chevron.
+        let text_rect = Rect::from_min_max(
+            pos2(icon_rect.right() + 6.0, rect.top()),
+            pos2(rect.right() - 20.0, rect.bottom()),
+        );
+        p.with_clip_rect(text_rect).text(
+            pos2(text_rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            material_target_label(*selected),
+            FontId::proportional(13.0),
+            theme::TEXT,
+        );
+
+        // Subtle dropdown chevron.
+        let cx = rect.right() - 11.0;
+        let cy = rect.center().y;
+        p.add(egui::Shape::line(
+            vec![
+                pos2(cx - 3.5, cy - 1.5),
+                pos2(cx, cy + 2.0),
+                pos2(cx + 3.5, cy - 1.5),
+            ],
+            Stroke::new(1.3_f32, theme::MUTED),
+        ));
+    }
+
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+
+    let mut changed = false;
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &response,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_min_width(232.0);
+            ui.set_max_width(248.0);
+            search_box(ui, search, "Search material…");
+            ui.add_space(4.0);
+            let needle = search.trim().to_lowercase();
+            let matches = |label: &str, alias: &str| {
+                needle.is_empty()
+                    || label.to_lowercase().contains(&needle)
+                    || (!alias.is_empty() && alias.to_lowercase().contains(&needle))
+            };
+
+            egui::ScrollArea::vertical()
+                .id_salt((id_salt, "list"))
+                .max_height(280.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+
+                    let fluids = [
+                        (MaterialTarget::DryLand, "Dry land", "land"),
+                        (MaterialTarget::Water, "Water", "fluid"),
+                        (MaterialTarget::Lava, "Lava", "fluid"),
+                    ];
+                    let matching_fluids: Vec<_> = fluids
+                        .into_iter()
+                        .filter(|(_, label, alias)| matches(label, alias))
+                        .collect();
+                    if !matching_fluids.is_empty() {
+                        ui.label(
+                            egui::RichText::new("SURFACE & FLUIDS")
+                                .small()
+                                .strong()
+                                .color(theme::MUTED),
+                        );
+                        for (target, _, _) in matching_fluids {
+                            if material_row(ui, *selected == target, target).clicked() {
+                                *selected = target;
+                                changed = true;
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    let matching_layers: Vec<_> = FILTER_LAYERS
+                        .iter()
+                        .filter(|(id, name, _, _)| {
+                            let alias = if *id == layers::RESOURCES.id {
+                                "ores"
+                            } else {
+                                ""
+                            };
+                            matches(name, alias)
+                        })
+                        .collect();
+                    if !matching_layers.is_empty() {
+                        ui.label(
+                            egui::RichText::new("LAYERS")
+                                .small()
+                                .strong()
+                                .color(theme::MUTED),
+                        );
+                        for &&(id, _, _, _) in &matching_layers {
+                            let target = MaterialTarget::Layer(id);
+                            if material_row(ui, *selected == target, target).clicked() {
+                                *selected = target;
+                                changed = true;
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    let matching_terrains: Vec<_> = Terrain::all()
+                        .iter()
+                        .filter(|info| {
+                            info.fidelity != Fidelity::Custom && matches(info.name, info.id)
+                        })
+                        .collect();
+                    if !matching_terrains.is_empty() {
+                        ui.label(
+                            egui::RichText::new("TERRAIN")
+                                .small()
+                                .strong()
+                                .color(theme::MUTED),
+                        );
+                        for info in matching_terrains {
+                            let target = MaterialTarget::Terrain(info.terrain);
+                            if material_row(ui, *selected == target, target).clicked() {
+                                *selected = target;
+                                changed = true;
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
+                    }
+                });
+        },
+    );
+    changed
 }
 
 /// Draws a miniature pattern swatch and short legend matching `style` so users

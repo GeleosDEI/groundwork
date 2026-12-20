@@ -1,22 +1,30 @@
 //! Application state and the per-frame UI.
 
-use crate::canvas::{MapView, Overlay};
+use crate::canvas::{BrushOutline, BrushOverlay, MapView, Overlay};
 use crate::dialogs::{self, Dialog, ExportForm, NewWorldForm, Outcome, PendingAction};
 use crate::icons::{self, Icon};
 use crate::theme;
 use crate::tools::{self, Brush, BrushShape, PaintSettings, StrokeState, Tool};
 use crate::widgets;
 use eframe::egui::{self, vec2, Key, KeyboardShortcut, Modifiers, PointerButton, RichText, Sense};
+use groundwork_core::brush::{self, CustomBrush};
 use groundwork_core::erosion::{self, ErosionOptions};
 use groundwork_core::generate::generate;
 use groundwork_core::ops::{self, Falloff};
 use groundwork_core::{biomes, layers, Dimension, DimensionKind, GameMode, World};
 use groundwork_export::{ExportOptions, ExportReport};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const OVERWORLD: DimensionKind = DimensionKind::Overworld;
+const CUSTOM_BRUSH_THUMB_SIZE: u32 = 48;
+
+/// Loaded custom PNG brush paired with its cached UI thumbnail texture.
+struct CustomBrushEntry {
+    brush: Arc<CustomBrush>,
+    thumb: egui::TextureHandle,
+}
 
 /// An open world plus its file and history.
 struct Document {
@@ -117,6 +125,10 @@ pub struct App {
     tool: Tool,
     brush: Brush,
     paint: PaintSettings,
+    custom_brushes: Vec<CustomBrushEntry>,
+    selected_custom_brush: Option<usize>,
+    only_on_search: String,
+    except_on_search: String,
     view: MapView,
     stroke: Option<StrokeState>,
     hover: Option<(i32, i32)>,
@@ -142,6 +154,10 @@ impl App {
             tool: Tool::Raise,
             brush: Brush::default(),
             paint: PaintSettings::default(),
+            custom_brushes: Vec::new(),
+            selected_custom_brush: None,
+            only_on_search: String::new(),
+            except_on_search: String::new(),
             view: MapView::default(),
             stroke: None,
             hover: None,
@@ -151,10 +167,120 @@ impl App {
             allow_close: false,
             window_title: String::new(),
         };
+        app.reload_custom_brushes(&cc.egui_ctx);
         if let Some(path) = file {
             app.open_path(path);
         }
         app
+    }
+
+    fn make_brush_thumb(ctx: &egui::Context, brush: &CustomBrush) -> egui::TextureHandle {
+        let size = CUSTOM_BRUSH_THUMB_SIZE as usize;
+        let rgba = brush.thumbnail_rgba(CUSTOM_BRUSH_THUMB_SIZE);
+        let image = egui::ColorImage::from_rgba_unmultiplied([size, size], &rgba);
+        let id = match &brush.path {
+            Some(path) => format!("custom_brush:{}", path.display()),
+            None => format!("custom_brush:{}", brush.name),
+        };
+        ctx.load_texture(id, image, egui::TextureOptions::LINEAR)
+    }
+
+    fn reload_custom_brushes(&mut self, ctx: &egui::Context) {
+        let prev_path = self.brush.custom.as_ref().and_then(|b| b.path.clone());
+        let prev_name = self.brush.custom.as_ref().map(|b| b.name.clone());
+
+        let loaded = brush::default_brushes_dir()
+            .map(|dir| brush::load_brushes_from_dir(&dir))
+            .unwrap_or_default();
+
+        self.custom_brushes = loaded
+            .into_iter()
+            .map(|brush| {
+                let thumb = Self::make_brush_thumb(ctx, &brush);
+                CustomBrushEntry { brush, thumb }
+            })
+            .collect();
+
+        let matched = prev_path
+            .as_ref()
+            .and_then(|p| {
+                self.custom_brushes
+                    .iter()
+                    .position(|e| e.brush.path.as_ref() == Some(p))
+            })
+            .or_else(|| {
+                prev_name.as_ref().and_then(|name| {
+                    self.custom_brushes
+                        .iter()
+                        .position(|e| e.brush.name == *name)
+                })
+            });
+
+        self.selected_custom_brush =
+            matched.or_else(|| (!self.custom_brushes.is_empty()).then_some(0));
+        self.brush.custom = self
+            .selected_custom_brush
+            .and_then(|idx| self.custom_brushes.get(idx))
+            .map(|e| Arc::clone(&e.brush));
+    }
+
+    fn select_custom_brush(&mut self, idx: usize) {
+        if let Some(entry) = self.custom_brushes.get(idx) {
+            self.selected_custom_brush = Some(idx);
+            self.brush.custom = Some(Arc::clone(&entry.brush));
+            self.brush.shape = BrushShape::Custom;
+        }
+    }
+
+    fn import_custom_brush(&mut self, ctx: &egui::Context) {
+        let Some(src) = rfd::FileDialog::new()
+            .add_filter("PNG image", &["png"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(dir) = brush::default_brushes_dir() else {
+            self.toast(
+                ToastKind::Error,
+                "Couldn't determine the custom brushes folder.",
+            );
+            return;
+        };
+        match brush::import_brush_png(&src, &dir) {
+            Ok(imported) => {
+                let imported_path = imported.path.clone();
+                let name = imported.name.clone();
+                let (w, h) = (imported.width, imported.height);
+                self.reload_custom_brushes(ctx);
+                if let Some(idx) = self
+                    .custom_brushes
+                    .iter()
+                    .position(|e| e.brush.path == imported_path)
+                    .or_else(|| {
+                        self.custom_brushes
+                            .iter()
+                            .position(|e| e.brush.name == name)
+                    })
+                {
+                    self.select_custom_brush(idx);
+                } else {
+                    let thumb = Self::make_brush_thumb(ctx, &imported);
+                    let idx = self.custom_brushes.len();
+                    self.custom_brushes.push(CustomBrushEntry {
+                        brush: imported,
+                        thumb,
+                    });
+                    self.select_custom_brush(idx);
+                }
+                self.toast(
+                    ToastKind::Success,
+                    format!("Imported custom brush \"{name}\" ({w}×{h})"),
+                );
+            }
+            Err(e) => {
+                self.toast(ToastKind::Error, format!("Couldn't import brush: {e}"));
+            }
+        }
     }
 
     fn toast(&mut self, kind: ToastKind, text: impl Into<String>) {
@@ -692,6 +818,339 @@ impl App {
             });
     }
 
+    fn brush_card(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let mut do_import = false;
+        let mut do_reload = false;
+        let mut clicked_brush: Option<usize> = None;
+
+        theme::card(ui, "Brush", |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized([48.0, 20.0], egui::Label::new("Size"));
+                // Leave room for the value box so the row fits the card.
+                ui.spacing_mut().slider_width = (ui.available_width() - 96.0).max(60.0);
+                ui.add(
+                    egui::Slider::new(&mut self.brush.radius, 1.0..=256.0)
+                        .logarithmic(true)
+                        .suffix(" blocks"),
+                );
+            });
+            if matches!(
+                self.tool,
+                Tool::Raise | Tool::Lower | Tool::Smooth | Tool::Erode
+            ) {
+                ui.horizontal(|ui| {
+                    ui.add_sized([48.0, 20.0], egui::Label::new("Power"));
+                    ui.spacing_mut().slider_width = (ui.available_width() - 96.0).max(60.0);
+                    ui.add(
+                        egui::Slider::new(&mut self.brush.strength, 0.05..=1.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    );
+                });
+            }
+            if self.brush.shape != BrushShape::Custom {
+                ui.label(RichText::new("Edge").small().color(theme::MUTED));
+                widgets::segmented(
+                    ui,
+                    &mut self.brush.falloff,
+                    &[
+                        (Falloff::Constant, "Hard"),
+                        (Falloff::Smooth, "Soft"),
+                        (Falloff::Linear, "Linear"),
+                        (Falloff::Spike, "Spike"),
+                    ],
+                );
+            }
+            ui.label(RichText::new("Shape").small().color(theme::MUTED));
+            let prev_shape = self.brush.shape;
+            widgets::segmented_icons(
+                ui,
+                &mut self.brush.shape,
+                &[
+                    (BrushShape::Round, Icon::ShapeRound, "Round"),
+                    (BrushShape::Square, Icon::ShapeSquare, "Square"),
+                ],
+            );
+            ui.add_space(-4.0);
+            widgets::segmented_icons(
+                ui,
+                &mut self.brush.shape,
+                &[
+                    (BrushShape::Organic, Icon::ShapeOrganic, "Organic"),
+                    (BrushShape::Custom, Icon::ShapeCustom, "Custom"),
+                ],
+            );
+            if self.brush.shape == BrushShape::Custom
+                && prev_shape != BrushShape::Custom
+                && self.brush.custom.is_none()
+                && !self.custom_brushes.is_empty()
+            {
+                clicked_brush = Some(0);
+            }
+
+            if self.brush.shape == BrushShape::Custom {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized([48.0, 20.0], egui::Label::new("Rotate"));
+                    ui.spacing_mut().slider_width = (ui.available_width() - 78.0).max(60.0);
+                    ui.add(
+                        egui::Slider::new(&mut self.brush.rotation_deg, 0.0..=360.0)
+                            .suffix("°")
+                            .max_decimals(0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    do_import = icons::icon_button(ui, Icon::Open, "Import PNG…", false)
+                        .on_hover_text("Import a greyscale PNG into the custom brushes folder")
+                        .clicked();
+                    do_reload = icons::square_icon_button(
+                        ui,
+                        Icon::Reload,
+                        14.0,
+                        vec2(30.0, 30.0),
+                        8.0,
+                        false,
+                    )
+                    .on_hover_text("Reload custom brushes from disk")
+                    .clicked();
+                });
+
+                if self.custom_brushes.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No custom brushes yet. Click Import PNG… to add greyscale PNG brushes.",
+                        )
+                        .small()
+                        .color(theme::MUTED),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("custom_brushes_grid")
+                        .max_height(176.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            const COLS: usize = 4;
+                            const TILE: f32 = 52.0;
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for row_start in (0..self.custom_brushes.len()).step_by(COLS) {
+                                let row_end = (row_start + COLS).min(self.custom_brushes.len());
+                                ui.horizontal(|ui| {
+                                    for idx in row_start..row_end {
+                                        let entry = &self.custom_brushes[idx];
+                                        let selected = self.selected_custom_brush == Some(idx);
+                                        let (rect, response) = ui
+                                            .allocate_exact_size(vec2(TILE, TILE), Sense::click());
+                                        if ui.is_rect_visible(rect) {
+                                            let p = ui.painter();
+                                            let rounding = egui::Rounding::same(6.0);
+                                            p.rect_filled(rect, rounding, theme::BG);
+                                            let img_rect = rect.shrink(3.0);
+                                            p.image(
+                                                entry.thumb.id(),
+                                                img_rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                egui::Color32::WHITE,
+                                            );
+                                            let stroke = if selected {
+                                                egui::Stroke::new(2.0_f32, theme::ACCENT)
+                                            } else if response.hovered() {
+                                                egui::Stroke::new(1.5_f32, theme::TEXT)
+                                            } else {
+                                                egui::Stroke::new(1.0_f32, theme::BORDER)
+                                            };
+                                            p.rect_stroke(rect, rounding, stroke);
+                                        }
+                                        let tip = format!(
+                                            "{}\n{}×{} px",
+                                            entry.brush.name, entry.brush.width, entry.brush.height
+                                        );
+                                        if response
+                                            .on_hover_text(tip)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            clicked_brush = Some(idx);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    if let Some(active) = &self.brush.custom {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}×{} px",
+                                active.name, active.width, active.height
+                            ))
+                            .small()
+                            .color(theme::MUTED),
+                        );
+                    }
+                }
+            }
+
+            ui.label(
+                RichText::new("[ and ] change the size")
+                    .small()
+                    .color(theme::MUTED),
+            );
+        });
+
+        if let Some(idx) = clicked_brush {
+            self.select_custom_brush(idx);
+        }
+        if do_import {
+            self.import_custom_brush(ctx);
+        }
+        if do_reload {
+            self.reload_custom_brushes(ctx);
+            self.toast(
+                ToastKind::Info,
+                format!("Loaded {} custom brush(es)", self.custom_brushes.len()),
+            );
+        }
+    }
+
+    fn filter_card(&mut self, ui: &mut egui::Ui) {
+        let is_active = self.brush.filter.is_active();
+        let active_count = self.brush.filter.active_count();
+        let (min_y, max_y) = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.world.dimension(OVERWORLD))
+            .map_or((-64, 319), |d| (d.min_height, d.max_height - 1));
+        self.brush.filter.elevation = self.brush.filter.elevation.clamp(min_y, max_y);
+
+        let mut do_reset = false;
+        theme::card_with_header(
+            ui,
+            "Mask / Filter",
+            |ui| {
+                if is_active {
+                    egui::Frame::none()
+                        .fill(theme::ACCENT_DIM)
+                        .rounding(egui::Rounding::same(10.0))
+                        .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT))
+                        .inner_margin(egui::Margin::symmetric(7.0, 1.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                icons::draw_inline(ui, Icon::Filter, 10.5, theme::ACCENT);
+                                ui.label(
+                                    RichText::new(format!("{active_count} active"))
+                                        .small()
+                                        .strong()
+                                        .color(theme::ACCENT),
+                                );
+                            });
+                        });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(is_active, egui::Button::new("Reset").small())
+                        .on_hover_text("Clear all active brush mask constraints")
+                        .clicked()
+                    {
+                        do_reset = true;
+                    }
+                });
+            },
+            |ui| {
+                ui.label(RichText::new("Elevation").small().color(theme::MUTED));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_sized(
+                        [68.0, 26.0],
+                        egui::DragValue::new(&mut self.brush.filter.elevation)
+                            .range(min_y..=max_y)
+                            .prefix("Y "),
+                    );
+                    let mut above_y = self.brush.filter.above_elevation;
+                    if ui
+                        .checkbox(&mut above_y, "Above")
+                        .on_hover_text("Only affect columns at or above this elevation (≥ Y)")
+                        .changed()
+                    {
+                        self.brush.filter.set_above_elevation(above_y);
+                    }
+                    let mut below_y = self.brush.filter.below_elevation;
+                    if ui
+                        .checkbox(&mut below_y, "Below")
+                        .on_hover_text("Only affect columns at or below this elevation (≤ Y)")
+                        .changed()
+                    {
+                        self.brush.filter.set_below_elevation(below_y);
+                    }
+                });
+
+                ui.label(RichText::new("Slope angle").small().color(theme::MUTED));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_sized(
+                        [68.0, 26.0],
+                        egui::DragValue::new(&mut self.brush.filter.slope_deg)
+                            .range(0.0..=89.0)
+                            .speed(0.5)
+                            .max_decimals(1)
+                            .suffix("°"),
+                    );
+                    let mut above_s = self.brush.filter.above_slope;
+                    if ui
+                        .checkbox(&mut above_s, "Above")
+                        .on_hover_text("Only affect slopes at or above this angle (≥ deg)")
+                        .changed()
+                    {
+                        self.brush.filter.set_above_slope(above_s);
+                    }
+                    let mut below_s = self.brush.filter.below_slope;
+                    if ui
+                        .checkbox(&mut below_s, "Below")
+                        .on_hover_text("Only affect slopes at or below this angle (≤ deg)")
+                        .changed()
+                    {
+                        self.brush.filter.set_below_slope(below_s);
+                    }
+                });
+
+                ui.label(RichText::new("Material").small().color(theme::MUTED));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_sized(
+                        [84.0, 28.0],
+                        egui::Checkbox::new(&mut self.brush.filter.only_on_enabled, "Only on"),
+                    );
+                    if widgets::material_target_picker(
+                        ui,
+                        "filter_only_on",
+                        &mut self.brush.filter.only_on_target,
+                        &mut self.only_on_search,
+                    ) {
+                        self.brush.filter.only_on_enabled = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_sized(
+                        [84.0, 28.0],
+                        egui::Checkbox::new(&mut self.brush.filter.except_on_enabled, "Except on"),
+                    );
+                    if widgets::material_target_picker(
+                        ui,
+                        "filter_except_on",
+                        &mut self.brush.filter.except_on_target,
+                        &mut self.except_on_search,
+                    ) {
+                        self.brush.filter.except_on_enabled = true;
+                    }
+                });
+            },
+        );
+        if do_reset {
+            self.brush.filter.reset();
+        }
+    }
+
     fn inspector(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("inspector")
             .exact_width(300.0)
@@ -713,65 +1172,9 @@ impl App {
                         ui.add_space(6.0);
 
                         if self.tool.uses_brush() {
-                            theme::card(ui, "Brush", |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.add_sized([44.0, 20.0], egui::Label::new("Size"));
-                                    // Leave room for the value box so the row fits the card.
-                                    ui.spacing_mut().slider_width =
-                                        (ui.available_width() - 96.0).max(60.0);
-                                    ui.add(
-                                        egui::Slider::new(&mut self.brush.radius, 1.0..=256.0)
-                                            .logarithmic(true)
-                                            .suffix(" blocks"),
-                                    );
-                                });
-                                if matches!(
-                                    self.tool,
-                                    Tool::Raise
-                                        | Tool::Lower
-                                        | Tool::Flatten
-                                        | Tool::Smooth
-                                        | Tool::Erode
-                                ) {
-                                    ui.horizontal(|ui| {
-                                        ui.add_sized([44.0, 20.0], egui::Label::new("Power"));
-                                        ui.spacing_mut().slider_width =
-                                            (ui.available_width() - 96.0).max(60.0);
-                                        ui.add(
-                                            egui::Slider::new(&mut self.brush.strength, 0.05..=1.0)
-                                                .custom_formatter(|v, _| {
-                                                    format!("{:.0}%", v * 100.0)
-                                                }),
-                                        );
-                                    });
-                                }
-                                ui.label(RichText::new("Edge").small().color(theme::MUTED));
-                                widgets::segmented(
-                                    ui,
-                                    &mut self.brush.falloff,
-                                    &[
-                                        (Falloff::Constant, "Hard"),
-                                        (Falloff::Smooth, "Soft"),
-                                        (Falloff::Linear, "Linear"),
-                                        (Falloff::Spike, "Spike"),
-                                    ],
-                                );
-                                ui.label(RichText::new("Shape").small().color(theme::MUTED));
-                                widgets::segmented_icons(
-                                    ui,
-                                    &mut self.brush.shape,
-                                    &[
-                                        (BrushShape::Round, Icon::ShapeRound, "Round"),
-                                        (BrushShape::Square, Icon::ShapeSquare, "Square"),
-                                        (BrushShape::Organic, Icon::ShapeOrganic, "Organic"),
-                                    ],
-                                );
-                                ui.label(
-                                    RichText::new("[ and ] change the size")
-                                        .small()
-                                        .color(theme::MUTED),
-                                );
-                            });
+                            self.brush_card(ctx, ui);
+                            ui.add_space(6.0);
+                            self.filter_card(ui);
                             ui.add_space(6.0);
                         }
 
@@ -1355,13 +1758,17 @@ impl App {
         let brush = (self.tool.uses_brush() && !space)
             .then_some(())
             .and(self.hover)
-            .map(|(x, y)| {
-                (
-                    x,
-                    y,
-                    self.brush.radius,
-                    self.brush.shape == BrushShape::Square,
-                )
+            .map(|(x, y)| BrushOverlay {
+                x,
+                y,
+                radius: self.brush.radius,
+                outline: match self.brush.shape {
+                    BrushShape::Square => BrushOutline::Square,
+                    BrushShape::Custom => BrushOutline::Custom {
+                        rotation_deg: self.brush.rotation_deg,
+                    },
+                    BrushShape::Round | BrushShape::Organic => BrushOutline::Circle,
+                },
             });
         let overlay = Overlay {
             spawn: doc.world.spawn,

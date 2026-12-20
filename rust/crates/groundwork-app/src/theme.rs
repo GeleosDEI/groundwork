@@ -280,6 +280,16 @@ pub fn apply(ctx: &egui::Context) {
 
 /// A rounded card used to group controls in side panels.
 pub fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    card_with_header(ui, title, |_| {}, add)
+}
+
+/// A rounded card with an optional right-side header area (badges, reset button, etc.).
+pub fn card_with_header<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    header_extra: impl FnOnce(&mut egui::Ui),
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     egui::Frame::none()
         .fill(SURFACE)
         .rounding(Rounding::same(12.0))
@@ -287,12 +297,15 @@ pub fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -
         .inner_margin(Margin::same(14.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(title.to_uppercase())
-                    .small()
-                    .strong()
-                    .color(MUTED),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(title.to_uppercase())
+                        .small()
+                        .strong()
+                        .color(MUTED),
+                );
+                header_extra(ui);
+            });
             ui.add_space(2.0);
             add(ui)
         })
