@@ -5,6 +5,7 @@ use crate::theme;
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Rect, Rounding, Sense, Stroke, Vec2,
 };
+use groundwork_core::layers::{OverlayPattern, OverlayStyle};
 use groundwork_core::render::terrain_colour;
 use groundwork_core::terrain::Fidelity;
 use groundwork_core::{biomes, Terrain};
@@ -304,5 +305,81 @@ pub fn segmented_icons<T: PartialEq + Copy>(
                 *value = option;
             }
         }
+    });
+}
+
+/// Draws a miniature pattern swatch and short legend matching `style` so users
+/// can recognise painted non-surface overlays (such as Ores and Caverns) on
+/// the Terrain map view.
+pub fn overlay_legend(ui: &mut egui::Ui, style: OverlayStyle) {
+    let accent = colour(style.colour);
+    let label = match style.pattern {
+        OverlayPattern::Stipple => "Map overlay: stipple (Terrain view)",
+        OverlayPattern::DiagonalHatch => "Map overlay: diagonal hatch (Terrain view)",
+        OverlayPattern::CrossHatch => "Map overlay: cross-hatch (Terrain view)",
+        OverlayPattern::SolidTint => "Map overlay: colour tint (Terrain view)",
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let rounding = Rounding::same(4.0);
+            // Muted terrain backdrop with the overlay's subtle base wash.
+            p.rect_filled(rect, rounding, Color32::from_rgb(0x4b, 0x70, 0x35));
+            p.rect_filled(rect, rounding, accent.gamma_multiply(0.28));
+            let inset = rect.shrink(2.5);
+            let stroke = Stroke::new(1.5_f32, accent);
+            match style.pattern {
+                OverlayPattern::Stipple => {
+                    for (u, v) in [
+                        (0.20, 0.22),
+                        (0.75, 0.28),
+                        (0.45, 0.52),
+                        (0.22, 0.78),
+                        (0.78, 0.75),
+                    ] {
+                        p.circle_filled(
+                            pos2(
+                                inset.left() + u * inset.width(),
+                                inset.top() + v * inset.height(),
+                            ),
+                            1.5,
+                            accent,
+                        );
+                    }
+                }
+                OverlayPattern::DiagonalHatch => {
+                    p.line_segment(
+                        [
+                            inset.left_top() + vec2(0.0, 5.5),
+                            inset.left_top() + vec2(5.5, 0.0),
+                        ],
+                        stroke,
+                    );
+                    p.line_segment([inset.left_bottom(), inset.right_top()], stroke);
+                    p.line_segment(
+                        [
+                            inset.right_bottom() - vec2(5.5, 0.0),
+                            inset.right_bottom() - vec2(0.0, 5.5),
+                        ],
+                        stroke,
+                    );
+                }
+                OverlayPattern::CrossHatch => {
+                    p.line_segment([inset.left_bottom(), inset.right_top()], stroke);
+                    p.line_segment([inset.left_top(), inset.right_bottom()], stroke);
+                }
+                OverlayPattern::SolidTint => {
+                    p.rect_filled(inset, Rounding::same(2.0), accent.gamma_multiply(0.65));
+                }
+            }
+            p.rect_stroke(
+                rect,
+                rounding,
+                Stroke::new(1.0_f32, Color32::from_white_alpha(45)),
+            );
+        }
+        ui.label(egui::RichText::new(label).small().color(theme::TEXT));
     });
 }

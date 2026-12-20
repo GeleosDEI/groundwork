@@ -819,12 +819,16 @@ impl App {
                                             ),
                                             "Resources" => (
                                                 Icon::Ores,
-                                                egui::Color32::from_rgb(0xfb, 0xbf, 0x24),
+                                                layer.overlay.map_or(theme::ACCENT, |s| {
+                                                    widgets::colour(s.colour)
+                                                }),
                                                 "Ores — underground pockets",
                                             ),
                                             "Caverns" => (
                                                 Icon::Caverns,
-                                                egui::Color32::from_rgb(0xe8, 0x79, 0xf9),
+                                                layer.overlay.map_or(theme::ACCENT, |s| {
+                                                    widgets::colour(s.colour)
+                                                }),
                                                 "Caverns — underground caves",
                                             ),
                                             _ => (Icon::Biome, theme::ACCENT, "Biome"),
@@ -839,18 +843,17 @@ impl App {
                                         .clicked();
                                         if chosen {
                                             self.paint.layer = i;
-                                            // Biomes are invisible in the terrain view, so show them.
-                                            if layer.id == layers::BIOME.id {
-                                                self.view.view =
-                                                    groundwork_core::render::View::Biomes;
-                                            }
+                                            // Biomes only appear in biome view; all other layers
+                                            // (surface features and underground overlays) appear
+                                            // in terrain view.
+                                            self.view.view = view_for_layer(layer);
                                         }
                                     }
                                 });
                                 let layer = self.paint.layer_def();
                                 if layer.size == layers::DataSize::Nibble {
                                     let hint = match layer.id {
-                                        "Resources" => "8 is WorldPainter's normal amount; 15 is nearly twice as rich",
+                                        "Resources" => "8 is WorldPainter's normal amount; 15 is nearly twice as rich; right-drag removes",
                                         "Caverns" => "higher hollows out more rock; right-drag removes",
                                         _ => "15 is a dense forest; right-drag clears trees",
                                     };
@@ -858,6 +861,9 @@ impl App {
                                     theme::card(ui, "Strength", |ui| {
                                         ui.spacing_mut().slider_width = ui.available_width() - 60.0;
                                         ui.add(egui::Slider::new(&mut self.paint.layer_strength, 1..=15));
+                                        if let Some(style) = layer.overlay {
+                                            widgets::overlay_legend(ui, style);
+                                        }
                                         ui.label(RichText::new(hint).small().color(theme::MUTED));
                                     });
                                 }
@@ -1152,6 +1158,17 @@ impl App {
                                     Icon::Biome,
                                     format!("{}{auto}", biomes::display_name(id).unwrap_or("?")),
                                 );
+                            }
+                            if let Some(ores) = dim
+                                .layer_value_at(layers::RESOURCES, x, y)
+                                .filter(|&v| v > 0)
+                            {
+                                stat(ui, Icon::Ores, format!("ores {ores}"));
+                            }
+                            if let Some(caverns) =
+                                dim.layer_value_at(layers::CAVERNS, x, y).filter(|&v| v > 0)
+                            {
+                                stat(ui, Icon::Caverns, format!("caverns {caverns}"));
                             }
                         }
                         (Some((x, y)), _) => {
@@ -1646,5 +1663,49 @@ impl eframe::App for App {
             .show(ctx, |ui| self.canvas(ui));
         self.dialogs(ctx);
         self.toasts(ctx);
+    }
+}
+
+/// Returns the map view that renders `layer` (`Biomes` for the biome layer,
+/// `Terrain` for surface features and underground overlays).
+fn view_for_layer(layer: &layers::LayerDef) -> groundwork_core::render::View {
+    if layer.id == layers::BIOME.id {
+        groundwork_core::render::View::Biomes
+    } else {
+        groundwork_core::render::View::Terrain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use groundwork_core::render::{LayerOverlay, View};
+
+    #[test]
+    fn selecting_non_biome_layer_returns_to_terrain_view_with_overlays() {
+        assert_eq!(view_for_layer(layers::BIOME), View::Biomes);
+        assert_eq!(
+            LayerOverlay::default_for_view(view_for_layer(layers::BIOME)),
+            LayerOverlay::None
+        );
+
+        for layer in [
+            layers::RESOURCES,
+            layers::CAVERNS,
+            layers::FROST,
+            layers::DECIDUOUS,
+            layers::PINE,
+            layers::VOID,
+            layers::FLOOD_WITH_LAVA,
+        ] {
+            let view = view_for_layer(layer);
+            assert_eq!(
+                view,
+                View::Terrain,
+                "layer {} should use Terrain view",
+                layer.id
+            );
+            assert_eq!(LayerOverlay::default_for_view(view), LayerOverlay::All);
+        }
     }
 }
