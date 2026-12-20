@@ -439,9 +439,42 @@ pub fn paint_layer_filtered(
     value: u8,
     filter: &BrushFilter,
 ) -> usize {
-    let seed = dim.seed ^ 0x6c61_7965;
     let scaled = layer.size == DataSize::Nibble
         || (layer.size == DataSize::Byte && layer.id != layers::BIOME.id);
+    paint_layer_inner(dim, shape, falloff, scaled, value, filter, |d, x, y, v| {
+        d.set_layer_value_at(layer, x, y, v)
+    })
+}
+
+/// Sets a custom layer value (stored under string `key`, e.g. `"custom:<id>"`) on
+/// columns inside `shape` that satisfy `filter`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_custom_layer_filtered(
+    dim: &mut Dimension,
+    shape: &Shape,
+    falloff: Falloff,
+    key: &str,
+    data_size: DataSize,
+    default: u8,
+    value: u8,
+    filter: &BrushFilter,
+) -> usize {
+    let scaled = data_size != DataSize::Bit;
+    paint_layer_inner(dim, shape, falloff, scaled, value, filter, |d, x, y, v| {
+        d.set_custom_layer_value_at(key, data_size, default, x, y, v)
+    })
+}
+
+fn paint_layer_inner(
+    dim: &mut Dimension,
+    shape: &Shape,
+    falloff: Falloff,
+    scaled: bool,
+    value: u8,
+    filter: &BrushFilter,
+    mut set_value: impl FnMut(&mut Dimension, i32, i32, u8) -> bool,
+) -> usize {
+    let seed = dim.seed ^ 0x6c61_7965;
     let empty = filter.is_empty();
     let mut n = 0;
     shape.for_each(falloff, |x, y, s| {
@@ -453,7 +486,7 @@ pub fn paint_layer_filtered(
             None
         };
         if let Some(v) = applied.filter(|_| empty || filter.matches(dim, x, y)) {
-            if dim.set_layer_value_at(layer, x, y, v) {
+            if set_value(dim, x, y, v) {
                 n += 1;
             }
         }
@@ -901,5 +934,66 @@ mod tests {
         assert!((d2.height_at(0, 10).unwrap() - 70.0).abs() < 0.1);
         assert_eq!(d2.height_at(0, -10), Some(60.0));
         assert!((d2.height_at(0, 0).unwrap() - 65.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn paint_custom_layer_supports_nibble_and_bit_with_filters() {
+        let mut d = flat(60.0);
+        // Put Sand on x < 0 so filter can exclude it.
+        paint_terrain(
+            &mut d,
+            Shape::Rect {
+                x0: -20,
+                y0: -20,
+                x1: -1,
+                y1: 20,
+            },
+            Falloff::Constant,
+            Terrain::Sand,
+        );
+        let grass_only = BrushFilter {
+            only_on: Some(MaterialTarget::Terrain(Terrain::Grass)),
+            ..Default::default()
+        };
+        let circle = Shape::Circle {
+            x: 0,
+            y: 0,
+            radius: 10.0,
+        };
+        let touched = paint_custom_layer_filtered(
+            &mut d,
+            &circle,
+            Falloff::Linear,
+            "custom:rocks",
+            DataSize::Nibble,
+            0,
+            15,
+            &grass_only,
+        );
+        assert!(touched > 100);
+        assert_eq!(d.custom_layer_value_at("custom:rocks", 0, 0, 0), Some(15));
+        assert!(d.custom_layer_value_at("custom:rocks", 0, 8, 0).unwrap() < 15);
+        assert_eq!(d.custom_layer_value_at("custom:rocks", 0, -5, 0), Some(0));
+
+        // Bit ground-cover layer with constant falloff.
+        let rect = Shape::Rect {
+            x0: 2,
+            y0: 2,
+            x1: 5,
+            y1: 5,
+        };
+        let cover_touched = paint_custom_layer_filtered(
+            &mut d,
+            &rect,
+            Falloff::Constant,
+            "custom:moss",
+            DataSize::Bit,
+            0,
+            1,
+            &BrushFilter::default(),
+        );
+        assert_eq!(cover_touched, 16);
+        assert_eq!(d.custom_layer_value_at("custom:moss", 0, 3, 3), Some(1));
+        assert_eq!(d.custom_layer_value_at("custom:moss", 0, 1, 1), Some(0));
     }
 }

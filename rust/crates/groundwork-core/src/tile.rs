@@ -140,12 +140,16 @@ enum LayerBuffer {
 
 impl LayerBuffer {
     fn new(def: &LayerDef) -> Self {
-        match def.size {
+        Self::new_with(def.size, def.default)
+    }
+
+    fn new_with(size: DataSize, default: u8) -> Self {
+        match size {
             DataSize::Bit => {
-                LayerBuffer::Bit(vec![if def.default != 0 { u64::MAX } else { 0 }; AREA / 64])
+                LayerBuffer::Bit(vec![if default != 0 { u64::MAX } else { 0 }; AREA / 64])
             }
-            DataSize::Nibble => LayerBuffer::Nibble(Plane::Uniform(def.default)),
-            DataSize::Byte => LayerBuffer::Byte(Plane::Uniform(def.default)),
+            DataSize::Nibble => LayerBuffer::Nibble(Plane::Uniform(default)),
+            DataSize::Byte => LayerBuffer::Byte(Plane::Uniform(default)),
         }
     }
 
@@ -380,6 +384,41 @@ impl Tile {
             buffer.set(idx(x, y), value);
             self.layers.insert(layer.id.to_owned(), buffer);
         }
+    }
+
+    /// Reads a dynamic/custom layer value by string key, returning `default` if absent.
+    pub fn custom_layer_value(&self, key: &str, default: u8, x: i32, y: i32) -> u8 {
+        self.layers.get(key).map_or(default, |b| b.get(idx(x, y)))
+    }
+
+    /// Returns whether this tile has an allocated buffer for `key`.
+    pub fn has_custom_layer_data(&self, key: &str) -> bool {
+        self.layers.contains_key(key)
+    }
+
+    /// Writes a dynamic/custom layer value by string key, allocating lazily.
+    pub fn set_custom_layer_value(
+        &mut self,
+        key: &str,
+        size: DataSize,
+        default: u8,
+        x: i32,
+        y: i32,
+        value: u8,
+    ) {
+        let value = value.min(size.max_value());
+        if let Some(buffer) = self.layers.get_mut(key) {
+            buffer.set(idx(x, y), value);
+        } else if value != default {
+            let mut buffer = LayerBuffer::new_with(size, default);
+            buffer.set(idx(x, y), value);
+            self.layers.insert(key.to_owned(), buffer);
+        }
+    }
+
+    /// Removes all stored data for a layer key, returning whether it existed.
+    pub fn remove_layer(&mut self, key: &str) -> bool {
+        self.layers.remove(key).is_some()
     }
 
     /// Ids of layers with at least one non-default value.

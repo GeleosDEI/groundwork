@@ -10,6 +10,7 @@ pub mod biomes;
 #[rustfmt::skip]
 mod biomes_table;
 pub mod brush;
+pub mod custom;
 pub mod dimension;
 pub mod erosion;
 pub mod filter;
@@ -25,6 +26,11 @@ pub mod tile;
 pub mod world;
 
 pub use brush::{BrushError, CustomBrush};
+pub use custom::{
+    BlockSpec, CustomLayer, CustomObject, CustomObjectLayer, CustomTerrain, EdgeShape,
+    GroundCoverLayer, MaterialMode, MaterialRow, MixedMaterial, ObjectBlock, ObjectError,
+    PlantEntry, PlantKind, PlantSpecies, PlantsLayer,
+};
 pub use dimension::{Dimension, DimensionKind, Extent};
 pub use filter::{BrushFilter, MaterialTarget};
 pub use terrain::Terrain;

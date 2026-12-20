@@ -26,7 +26,7 @@ impl DataSize {
 }
 
 /// Geometric pattern used when drawing a non-surface layer as a map overlay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OverlayPattern {
     /// Intensity-scaled ordered stipple flecks (e.g. underground ore pockets).
     Stipple,
@@ -39,7 +39,7 @@ pub enum OverlayPattern {
 }
 
 /// Display metadata for rendering a non-surface layer as a map overlay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OverlayStyle {
     /// Base RGB accent colour for the overlay.
     pub colour: [u8; 3],

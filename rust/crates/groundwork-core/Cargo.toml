@@ -7,6 +7,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+groundwork-nbt.workspace = true
 serde.workspace = true
 bincode.workspace = true
 flate2.workspace = true

@@ -1,8 +1,9 @@
 //! Top-down preview rendering, the equivalent of `TileRenderer` with the
 //! default colour scheme and hill shading.
 
+use crate::custom::{CustomLayer, CustomTerrain};
 use crate::dimension::Dimension;
-use crate::layers;
+use crate::layers::{self, DataSize, OverlayStyle};
 use crate::terrain::Terrain;
 
 pub struct Image {
@@ -79,6 +80,31 @@ fn terracotta(block: &str) -> [u8; 3] {
         "red" => [0x8e, 0x3c, 0x2e],
         _ => [0x25, 0x16, 0x10],
     }
+}
+
+/// Approximate map colour of a terrain, checking user-configured [`CustomTerrain`]
+/// entries for `Terrain::Custom1..=Custom96` before falling back to [`terrain_colour`].
+pub fn terrain_colour_custom(terrain: Terrain, custom_terrains: &[CustomTerrain]) -> [u8; 3] {
+    if let Some(slot) = terrain.custom_slot() {
+        if let Some(ct) = custom_terrains.iter().find(|t| t.slot == slot) {
+            return ct.colour;
+        }
+    }
+    terrain_colour(terrain)
+}
+
+/// Optional world-level custom terrain and custom layer definitions supplied to renderers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderCustom<'a> {
+    pub terrains: &'a [CustomTerrain],
+    pub layers: &'a [CustomLayer],
+}
+
+/// Precomputed per-layer lookup entry avoiding per-pixel string allocations.
+struct ActiveCustomLayer {
+    key: String,
+    size: DataSize,
+    style: OverlayStyle,
 }
 
 /// What a rendered map shows.
@@ -176,6 +202,19 @@ pub fn render_view_overlay(
     view: View,
     overlay: LayerOverlay,
 ) -> Option<(Image, u32)> {
+    render_view_custom(dim, scale, max_side, view, overlay, RenderCustom::default())
+}
+
+/// Like [`render_view_overlay`], resolving custom terrain swatch colours and
+/// compositing painted custom layers from `custom`.
+pub fn render_view_custom(
+    dim: &Dimension,
+    scale: u32,
+    max_side: u32,
+    view: View,
+    overlay: LayerOverlay,
+    custom: RenderCustom<'_>,
+) -> Option<(Image, u32)> {
     let extent = dim.extent()?;
     let (w, h) = (extent.width() as u32, extent.height() as u32);
     let scale = scale
@@ -183,12 +222,22 @@ pub fn render_view_overlay(
         .max(w.div_ceil(max_side.max(1)))
         .max(h.div_ceil(max_side.max(1)));
     let (iw, ih) = (w.div_ceil(scale), h.div_ceil(scale));
+    let active_custom = collect_active_custom_layers(overlay, custom.layers, None);
     let mut pixels = vec![0u8; (iw * ih * 4) as usize];
     for py in 0..ih {
         for px in 0..iw {
             let x = extent.x0 + (px * scale) as i32;
             let y = extent.y0 + (py * scale) as i32;
-            if let Some(rgb) = column_colour(dim, x, y, scale as i32, view, overlay) {
+            if let Some(rgb) = column_colour(
+                dim,
+                x,
+                y,
+                scale as i32,
+                view,
+                overlay,
+                custom.terrains,
+                &active_custom,
+            ) {
                 let i = ((py * iw + px) * 4) as usize;
                 pixels[i..i + 3].copy_from_slice(&rgb);
                 pixels[i + 3] = 255;
@@ -263,6 +312,31 @@ pub fn render_tile_view_overlay(
     overlay: LayerOverlay,
     out: &mut [u8],
 ) -> bool {
+    render_tile_view_custom(
+        dim,
+        tx,
+        ty,
+        step,
+        view,
+        overlay,
+        RenderCustom::default(),
+        out,
+    )
+}
+
+/// Like [`render_tile_view_overlay`], resolving custom terrain swatch colours and
+/// compositing painted custom layers from `custom`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_tile_view_custom(
+    dim: &Dimension,
+    tx: i32,
+    ty: i32,
+    step: i32,
+    view: View,
+    overlay: LayerOverlay,
+    custom: RenderCustom<'_>,
+    out: &mut [u8],
+) -> bool {
     use crate::tile::TILE_SIZE;
     assert!(
         step > 0 && TILE_SIZE % step == 0,
@@ -274,16 +348,53 @@ pub fn render_tile_view_overlay(
         return false;
     };
     let tile_overlay = narrow_overlay_for_tile(tile, overlay);
+    let active_custom = collect_active_custom_layers(overlay, custom.layers, Some(tile));
     for py in 0..side {
         for px in 0..side {
             let i = ((py * side + px) * 4) as usize;
             let (x, y) = (tx * TILE_SIZE + px * step, ty * TILE_SIZE + py * step);
-            let rgb = column_colour(dim, x, y, step, view, tile_overlay).unwrap_or([0, 0, 0]);
+            let rgb = column_colour(
+                dim,
+                x,
+                y,
+                step,
+                view,
+                tile_overlay,
+                custom.terrains,
+                &active_custom,
+            )
+            .unwrap_or([0, 0, 0]);
             out[i..i + 3].copy_from_slice(&rgb);
             out[i + 3] = 255;
         }
     }
     true
+}
+
+fn collect_active_custom_layers(
+    overlay: LayerOverlay,
+    custom_layers: &[CustomLayer],
+    tile: Option<&crate::tile::Tile>,
+) -> Vec<ActiveCustomLayer> {
+    if overlay != LayerOverlay::All || custom_layers.is_empty() {
+        return Vec::new();
+    }
+    custom_layers
+        .iter()
+        .filter_map(|layer| {
+            let key = layer.layer_key();
+            if let Some(t) = tile {
+                if !t.has_custom_layer_data(&key) {
+                    return None;
+                }
+            }
+            Some(ActiveCustomLayer {
+                key,
+                size: layer.data_size(),
+                style: layer.overlay_style(),
+            })
+        })
+        .collect()
 }
 
 /// Skips per-pixel overlay lookups when a tile has no allocated data for the
@@ -351,6 +462,7 @@ pub fn column_biome(dim: &Dimension, x: i32, y: i32) -> Option<u8> {
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn column_colour(
     dim: &Dimension,
     x: i32,
@@ -358,6 +470,8 @@ fn column_colour(
     step: i32,
     view: View,
     overlay: LayerOverlay,
+    custom_terrains: &[CustomTerrain],
+    active_custom_layers: &[ActiveCustomLayer],
 ) -> Option<[u8; 3]> {
     let height = dim.height_at(x, y)?;
     if dim.layer_value_at(layers::VOID, x, y) == Some(1) {
@@ -377,7 +491,8 @@ fn column_colour(
             let frost = dim.layer_value_at(layers::FROST, x, y) == Some(1);
             let int_height = crate::java_round(height);
 
-            let mut rgb = terrain_colour(dim.terrain_at(x, y)?).map(|c| f32::from(c) * shade);
+            let mut rgb = terrain_colour_custom(dim.terrain_at(x, y)?, custom_terrains)
+                .map(|c| f32::from(c) * shade);
 
             if water > int_height {
                 let lava = dim.layer_value_at(layers::FLOOD_WITH_LAVA, x, y) == Some(1);
@@ -417,11 +532,18 @@ fn column_colour(
         }
     };
 
-    if overlay != LayerOverlay::None {
+    if overlay != LayerOverlay::None || !active_custom_layers.is_empty() {
         // Clamp base colour before compositing overlays so bright hill-shaded
         // slopes (e.g. snow) still show crisp overlay tints.
         rgb = rgb.map(|c| c.clamp(0.0, 255.0));
         apply_overlays(&mut rgb, dim, x, y, step, overlay);
+        for custom in active_custom_layers {
+            if let Some(value) = dim.custom_layer_value_at(&custom.key, 0, x, y) {
+                if value != 0 {
+                    apply_overlay_value(&mut rgb, value, custom.size, x, y, step, custom.style);
+                }
+            }
+        }
     }
 
     Some(rgb.map(|c| c.clamp(0.0, 255.0) as u8))
@@ -487,8 +609,19 @@ fn apply_layer_overlay(
     if value == layer.default {
         return;
     }
+    apply_overlay_value(rgb, value, layer.size, x, y, step, style);
+}
 
-    let frac = match layer.size {
+fn apply_overlay_value(
+    rgb: &mut [f32; 3],
+    value: u8,
+    size: layers::DataSize,
+    x: i32,
+    y: i32,
+    step: i32,
+    style: layers::OverlayStyle,
+) {
+    let frac = match size {
         layers::DataSize::Bit => 1.0,
         layers::DataSize::Nibble => value.min(15) as f32 / 15.0,
         layers::DataSize::Byte => value as f32 / 255.0,
@@ -918,5 +1051,95 @@ mod tests {
             pixel_rgb(&base, TILE_SIZE, 4, 4),
             pixel_rgb(&custom, TILE_SIZE, 4, 4)
         );
+    }
+
+    #[test]
+    fn custom_terrain_swatch_and_custom_layer_render() {
+        use crate::custom::{
+            CustomLayer, CustomTerrain, EdgeShape, GroundCoverLayer, MixedMaterial,
+        };
+        use crate::layers::OverlayPattern;
+
+        let mut dim = flat_overworld_tile();
+        // Paint Custom2 terrain on x in 0..16, y in 0..16.
+        for y in 0..16 {
+            for x in 0..16 {
+                dim.set_terrain_at(x, y, Terrain::Custom2);
+            }
+        }
+        // Paint a custom GroundCover layer on x in 32..48, y in 0..16.
+        let cover = CustomLayer::GroundCover(GroundCoverLayer {
+            id: "red_moss".into(),
+            name: "Red Moss".into(),
+            colour: [0xe0, 0x20, 0x20],
+            pattern: OverlayPattern::SolidTint,
+            material: MixedMaterial::simple("minecraft:red_wool"),
+            thickness: 1,
+            edge_shape: EdgeShape::Sheer,
+            edge_width: 0,
+        });
+        let key = cover.layer_key();
+        for y in 0..16 {
+            for x in 32..48 {
+                dim.set_custom_layer_value_at(&key, cover.data_size(), 0, x, y, 1);
+            }
+        }
+
+        let terrains = [CustomTerrain {
+            slot: 2,
+            name: "Bright Cyan".into(),
+            colour: [0x10, 0xd0, 0xe0],
+            material: MixedMaterial::simple("minecraft:prismarine"),
+            default_biome: 1,
+        }];
+        let custom_layers = [cover];
+        let rc = RenderCustom {
+            terrains: &terrains,
+            layers: &custom_layers,
+        };
+
+        let len = (TILE_SIZE * TILE_SIZE * 4) as usize;
+        let (mut plain, mut with_custom) = (vec![0u8; len], vec![0u8; len]);
+        assert!(render_tile_view_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            View::Terrain,
+            LayerOverlay::All,
+            &mut plain,
+        ));
+        assert!(render_tile_view_custom(
+            &dim,
+            0,
+            0,
+            1,
+            View::Terrain,
+            LayerOverlay::All,
+            rc,
+            &mut with_custom,
+        ));
+
+        // Flat custom terrain pixel matches CustomTerrain::colour exactly (shade = 1.0).
+        assert_eq!(pixel_rgb(&with_custom, TILE_SIZE, 8, 8), [0x10, 0xd0, 0xe0]);
+        assert_ne!(
+            pixel_rgb(&plain, TILE_SIZE, 8, 8),
+            pixel_rgb(&with_custom, TILE_SIZE, 8, 8)
+        );
+
+        // Custom layer shifts grass strongly towards red on (36, 8) and leaves (100, 100) untouched.
+        let b = pixel_rgb(&plain, TILE_SIZE, 36, 8);
+        let c = pixel_rgb(&with_custom, TILE_SIZE, 36, 8);
+        assert!(c[0] > b[0] + 60, "expected red shift: {b:?} -> {c:?}");
+        assert_eq!(
+            pixel_rgb(&plain, TILE_SIZE, 100, 100),
+            pixel_rgb(&with_custom, TILE_SIZE, 100, 100)
+        );
+
+        // render_view_custom produces identical pixels at scale 1.
+        let (img, scale) =
+            render_view_custom(&dim, 1, 128, View::Terrain, LayerOverlay::All, rc).unwrap();
+        assert_eq!(scale, 1);
+        assert_eq!(img.pixels, with_custom);
     }
 }

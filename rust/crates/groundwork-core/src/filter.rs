@@ -44,11 +44,13 @@ impl MaterialTarget {
                 _ => false,
             },
             MaterialTarget::Layer(id) => {
-                let Some(layer) = layers::find(id) else {
-                    return false;
-                };
-                dim.layer_value_at(layer, x, y)
-                    .is_some_and(|v| v != layer.default)
+                if let Some(layer) = layers::find(id) {
+                    dim.layer_value_at(layer, x, y)
+                        .is_some_and(|v| v != layer.default)
+                } else {
+                    dim.custom_layer_value_at(id, 0, x, y)
+                        .is_some_and(|v| v != 0)
+                }
             }
         }
     }

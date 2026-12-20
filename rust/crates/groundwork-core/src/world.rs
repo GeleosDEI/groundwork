@@ -1,5 +1,6 @@
 //! A world. Port of the data side of WorldPainter's `World2`.
 
+use crate::custom::{CustomLayer, CustomTerrain};
 use crate::dimension::{Dimension, DimensionKind};
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,10 @@ pub struct World {
     /// Whether vanilla structures generate outside the painted area.
     pub map_features: bool,
     dimensions: Vec<Dimension>,
+    /// User-defined custom terrain materials bound to `Terrain::Custom1..=Custom96`.
+    pub custom_terrains: Vec<CustomTerrain>,
+    /// User-defined paintable custom layers (Objects, GroundCover, Plants).
+    pub custom_layers: Vec<CustomLayer>,
 }
 
 impl World {
@@ -57,6 +62,8 @@ impl World {
             allow_cheats,
             map_features,
             dimensions,
+            custom_terrains: Vec::new(),
+            custom_layers: Vec::new(),
         }
     }
 
@@ -70,6 +77,8 @@ impl World {
             allow_cheats: false,
             map_features: true,
             dimensions: vec![overworld],
+            custom_terrains: Vec::new(),
+            custom_layers: Vec::new(),
         }
     }
 
@@ -98,5 +107,59 @@ impl World {
         }
         let i = self.dimensions.iter().position(|d| d.kind == kind)?;
         Some(self.dimensions.remove(i))
+    }
+
+    /// Looks up a configured custom terrain by its `1..=96` slot index.
+    pub fn custom_terrain(&self, slot: u8) -> Option<&CustomTerrain> {
+        self.custom_terrains.iter().find(|t| t.slot == slot)
+    }
+
+    /// Inserts or replaces the custom terrain configuration for `terrain.slot`.
+    pub fn set_custom_terrain(&mut self, terrain: CustomTerrain) {
+        self.custom_terrains.retain(|t| t.slot != terrain.slot);
+        self.custom_terrains.push(terrain);
+        self.custom_terrains.sort_by_key(|t| t.slot);
+    }
+
+    /// Removes the custom terrain configuration for `slot`, if present.
+    pub fn remove_custom_terrain(&mut self, slot: u8) -> Option<CustomTerrain> {
+        let pos = self.custom_terrains.iter().position(|t| t.slot == slot)?;
+        Some(self.custom_terrains.remove(pos))
+    }
+
+    /// Looks up a configured custom layer by its id.
+    pub fn custom_layer(&self, id: &str) -> Option<&CustomLayer> {
+        self.custom_layers.iter().find(|l| l.id() == id)
+    }
+
+    /// Adds a custom layer if no layer with the same id already exists.
+    pub fn add_custom_layer(&mut self, layer: CustomLayer) -> bool {
+        if self.custom_layers.iter().any(|l| l.id() == layer.id()) {
+            return false;
+        }
+        self.custom_layers.push(layer);
+        true
+    }
+
+    /// Replaces an existing custom layer with the same id, returning `true` if found.
+    pub fn update_custom_layer(&mut self, layer: CustomLayer) -> bool {
+        if let Some(slot) = self.custom_layers.iter_mut().find(|l| l.id() == layer.id()) {
+            *slot = layer;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes a custom layer by id and strips its `"custom:<id>"` data from every tile
+    /// in every dimension.
+    pub fn remove_custom_layer(&mut self, id: &str) -> Option<CustomLayer> {
+        let pos = self.custom_layers.iter().position(|l| l.id() == id)?;
+        let removed = self.custom_layers.remove(pos);
+        let key = removed.layer_key();
+        for dim in &mut self.dimensions {
+            dim.remove_layer(&key);
+        }
+        Some(removed)
     }
 }

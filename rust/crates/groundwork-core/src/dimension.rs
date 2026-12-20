@@ -1,7 +1,7 @@
 //! A dimension: a sparse collection of tiles plus export settings.
 //! Port of the data side of `org.pepsoft.worldpainter.Dimension`.
 
-use crate::layers::LayerDef;
+use crate::layers::{DataSize, LayerDef};
 use crate::terrain::Terrain;
 use crate::tile::{Tile, TILE_SIZE, TILE_SIZE_BITS, TILE_SIZE_MASK};
 use serde::{Deserialize, Serialize};
@@ -285,6 +285,36 @@ impl Dimension {
         self.column_mut(x, y)
             .map(|(t, lx, ly)| t.set_layer_value(layer, lx, ly, value))
             .is_some()
+    }
+
+    /// Reads a dynamic/custom layer value at `(x, y)` by string key.
+    pub fn custom_layer_value_at(&self, key: &str, default: u8, x: i32, y: i32) -> Option<u8> {
+        self.column(x, y)
+            .map(|(t, lx, ly)| t.custom_layer_value(key, default, lx, ly))
+    }
+
+    /// Writes a dynamic/custom layer value at `(x, y)` by string key.
+    pub fn set_custom_layer_value_at(
+        &mut self,
+        key: &str,
+        size: DataSize,
+        default: u8,
+        x: i32,
+        y: i32,
+        value: u8,
+    ) -> bool {
+        self.column_mut(x, y)
+            .map(|(t, lx, ly)| t.set_custom_layer_value(key, size, default, lx, ly, value))
+            .is_some()
+    }
+
+    /// Strips a layer buffer by key from every tile in this dimension.
+    pub fn remove_layer(&mut self, key: &str) {
+        for tile in self.tiles.values_mut() {
+            if tile.has_custom_layer_data(key) {
+                Arc::make_mut(tile).remove_layer(key);
+            }
+        }
     }
 
     /// Steepest gradient around a column, as in Java's `Tile.doGetSlope`.

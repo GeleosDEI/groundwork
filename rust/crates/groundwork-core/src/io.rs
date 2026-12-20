@@ -16,8 +16,9 @@ use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"GWRK";
 /// 1: initial format. 2: dimensions gained resources and caverns levels, and
-/// tiles store uniform data and heights compactly.
-const FORMAT_VERSION: u32 = 2;
+/// tiles store uniform data and heights compactly. 3: worlds gained
+/// `custom_terrains` and `custom_layers`.
+const FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug)]
 pub enum Error {
@@ -96,12 +97,13 @@ pub fn load(path: impl AsRef<Path>) -> Result<World, Error> {
         });
     }
     let version = u32::from_be_bytes(header[4..].try_into().unwrap());
-    if version > FORMAT_VERSION {
+    if version == 0 || version > FORMAT_VERSION {
         return Err(Error::UnsupportedVersion(version));
     }
     let data = BufReader::with_capacity(1 << 20, GzDecoder::new(input));
     Ok(match version {
         1 => bincode::deserialize_from::<_, v1::World>(data)?.into(),
+        2 => bincode::deserialize_from::<_, v2::World>(data)?.into(),
         _ => bincode::deserialize_from(data)?,
     })
 }
@@ -212,6 +214,38 @@ mod v1 {
                 w.allow_cheats,
                 w.map_features,
                 dimensions,
+            )
+        }
+    }
+}
+
+/// The version 2 layout, kept so v2 `.gwork` files open with empty custom collections.
+mod v2 {
+    use crate::dimension::Dimension;
+    use crate::world::GameMode;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    pub struct World {
+        name: String,
+        seed: u64,
+        spawn: (i32, i32),
+        game_mode: GameMode,
+        allow_cheats: bool,
+        map_features: bool,
+        dimensions: Vec<Dimension>,
+    }
+
+    impl From<World> for crate::world::World {
+        fn from(w: World) -> Self {
+            crate::world::World::from_parts(
+                w.name,
+                w.seed,
+                w.spawn,
+                w.game_mode,
+                w.allow_cheats,
+                w.map_features,
+                w.dimensions,
             )
         }
     }
@@ -365,5 +399,177 @@ mod tests {
         );
         // New settings take WorldPainter's defaults.
         assert_eq!((dim.resources_level, dim.caverns_level), (8, 0));
+        assert!(world.custom_terrains.is_empty());
+        assert!(world.custom_layers.is_empty());
+    }
+
+    #[test]
+    fn opens_version_2_files_and_round_trips_version_3_custom_data() {
+        use crate::custom::{
+            CustomLayer, CustomObject, CustomObjectLayer, CustomTerrain, EdgeShape,
+            GroundCoverLayer, MaterialMode, MaterialRow, MixedMaterial, ObjectBlock, PlantEntry,
+            PlantSpecies, PlantsLayer, DEFAULT_OBJECT_SPARSITY,
+        };
+        use crate::dimension::Dimension;
+        use crate::layers::OverlayPattern;
+        use crate::world::GameMode;
+
+        #[derive(serde::Serialize)]
+        struct V2World {
+            name: String,
+            seed: u64,
+            spawn: (i32, i32),
+            game_mode: GameMode,
+            allow_cheats: bool,
+            map_features: bool,
+            dimensions: Vec<Dimension>,
+        }
+
+        let dim = generate(&GenerateOptions {
+            width_tiles: 1,
+            length_tiles: 1,
+            seed: 11,
+            ..Default::default()
+        })
+        .unwrap();
+        let v2_world = V2World {
+            name: "LegacyV2".into(),
+            seed: 11,
+            spawn: (4, -3),
+            game_mode: GameMode::Survival,
+            allow_cheats: false,
+            map_features: true,
+            dimensions: vec![dim.clone()],
+        };
+        let v2_path =
+            std::env::temp_dir().join(format!("groundwork-v2-{}.gwork", std::process::id()));
+        {
+            let mut out = File::create(&v2_path).unwrap();
+            out.write_all(MAGIC).unwrap();
+            out.write_all(&2u32.to_be_bytes()).unwrap();
+            let mut gz = GzEncoder::new(out, Compression::fast());
+            bincode::serialize_into(&mut gz, &v2_world).unwrap();
+            gz.finish().unwrap();
+        }
+        let migrated = load(&v2_path).unwrap();
+        std::fs::remove_file(&v2_path).ok();
+        assert_eq!(migrated.name, "LegacyV2");
+        assert_eq!(migrated.spawn, (4, -3));
+        assert!(migrated.custom_terrains.is_empty());
+        assert!(migrated.custom_layers.is_empty());
+
+        // Now populate custom terrains + all 3 custom layer variants and round-trip v3.
+        let mut world = World::new("CustomV3", 11, dim);
+        world.set_custom_terrain(CustomTerrain {
+            slot: 3,
+            name: "Volcanic Basalt".into(),
+            colour: [0x33, 0x22, 0x44],
+            material: MixedMaterial {
+                mode: MaterialMode::Blobs,
+                rows: vec![
+                    MaterialRow {
+                        block: "minecraft:basalt".into(),
+                        occurrence: 700,
+                        scale: 12.0,
+                    },
+                    MaterialRow {
+                        block: "minecraft:blackstone".into(),
+                        occurrence: 300,
+                        scale: 8.0,
+                    },
+                ],
+                layer_scale: 1.0,
+            },
+            default_biome: 8,
+        });
+        assert!(
+            world.add_custom_layer(CustomLayer::Objects(CustomObjectLayer {
+                id: "boulders".into(),
+                name: "Boulders".into(),
+                colour: [0x88, 0x88, 0x99],
+                pattern: OverlayPattern::Stipple,
+                objects: vec![CustomObject {
+                    name: "rock".into(),
+                    dimensions: [1, 1, 1],
+                    offset: [0, 0, 0],
+                    blocks: vec![ObjectBlock {
+                        dx: 0,
+                        dy: 0,
+                        dz: 0,
+                        block: "minecraft:cobblestone".into(),
+                    }],
+                    frequency: 100,
+                    random_rotation: true,
+                    random_mirror: false,
+                    place_on_land: true,
+                    place_on_water: false,
+                    extend_foundation: true,
+                }],
+                sparsity: DEFAULT_OBJECT_SPARSITY,
+            }))
+        );
+        assert!(
+            world.add_custom_layer(CustomLayer::GroundCover(GroundCoverLayer {
+                id: "moss_cap".into(),
+                name: "Moss Cap".into(),
+                colour: [0x44, 0x99, 0x33],
+                pattern: OverlayPattern::SolidTint,
+                material: MixedMaterial::simple("minecraft:moss_block"),
+                thickness: 2,
+                edge_shape: EdgeShape::Smooth,
+                edge_width: 3,
+            }))
+        );
+        assert!(world.add_custom_layer(CustomLayer::Plants(PlantsLayer {
+            id: "meadow".into(),
+            name: "Meadow".into(),
+            colour: [0xff, 0xcc, 0x22],
+            pattern: OverlayPattern::CrossHatch,
+            plants: vec![PlantEntry {
+                species: PlantSpecies::Cornflower,
+                weight: 50,
+                min_growth: 0,
+                max_growth: 0,
+            }],
+            clear_existing: true,
+        })));
+        // Paint one custom layer column so tile persistence is exercised too.
+        let key = world.custom_layer("boulders").unwrap().layer_key();
+        world
+            .dimension_mut(crate::DimensionKind::Overworld)
+            .unwrap()
+            .set_custom_layer_value_at(&key, crate::layers::DataSize::Nibble, 0, 10, 10, 12);
+
+        let v3_path =
+            std::env::temp_dir().join(format!("groundwork-v3-{}.gwork", std::process::id()));
+        save(&world, &v3_path).unwrap();
+        let back = load(&v3_path).unwrap();
+        std::fs::remove_file(&v3_path).ok();
+
+        assert_eq!(back.custom_terrains, world.custom_terrains);
+        assert_eq!(back.custom_layers, world.custom_layers);
+        assert_eq!(
+            back.dimension(crate::DimensionKind::Overworld)
+                .unwrap()
+                .custom_layer_value_at(&key, 0, 10, 10),
+            Some(12)
+        );
+
+        // Removing the custom layer strips painted tile data across dimensions.
+        let mut back = back;
+        assert!(back.remove_custom_layer("boulders").is_some());
+        assert!(back.custom_layer("boulders").is_none());
+        assert_eq!(
+            back.dimension(crate::DimensionKind::Overworld)
+                .unwrap()
+                .custom_layer_value_at(&key, 0, 10, 10),
+            Some(0)
+        );
+        assert!(!back
+            .dimension(crate::DimensionKind::Overworld)
+            .unwrap()
+            .tile(0, 0)
+            .unwrap()
+            .has_custom_layer_data(&key));
     }
 }
