@@ -365,6 +365,12 @@ impl Tile {
             .map_or(layer.default, |b| b.get(idx(x, y)))
     }
 
+    /// Cheap check for whether this tile stores any buffer for `layer`.
+    /// When false, every column in the tile has `layer.default`.
+    pub(crate) fn has_layer_data(&self, layer: &LayerDef) -> bool {
+        self.layers.contains_key(layer.id)
+    }
+
     pub fn set_layer_value(&mut self, layer: &LayerDef, x: i32, y: i32, value: u8) {
         let value = value.min(layer.size.max_value());
         if let Some(buffer) = self.layers.get_mut(layer.id) {

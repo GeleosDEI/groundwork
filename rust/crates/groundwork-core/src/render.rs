@@ -91,6 +91,63 @@ pub enum View {
     Biomes,
 }
 
+/// Which non-surface layer overlays to composite on top of a rendered map view.
+///
+/// Painted underground and annotation layers (`Resources`, `Caverns`, and
+/// future layers such as `ReadOnly` or custom layers) have no direct surface
+/// block appearance. Only per-column painted values (`value != layer.default`)
+/// are drawn, so global export settings like `dim.resources_level` never tint
+/// unpainted terrain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LayerOverlay {
+    /// No extra layer overlays (plain terrain/surface features or biomes).
+    None,
+    /// All built-in overlay layers in [`layers::OVERLAY_LAYERS`] (`Resources`,
+    /// `Caverns`, and future built-in overlay layers).
+    #[default]
+    All,
+    /// Only the painted `Resources` (Ores) layer (`1..=15`).
+    Resources,
+    /// Only the painted `Caverns` layer (`1..=15`).
+    Caverns,
+    /// A specific built-in layer identified by [`layers::LayerDef::id`],
+    /// rendered with its configured [`layers::OverlayStyle`].
+    Layer(&'static str),
+    /// Any arbitrary [`layers::LayerDef`] with an explicit
+    /// [`layers::OverlayStyle`], allowing custom or user-defined layers to be
+    /// rendered without modifying `groundwork-core`.
+    Custom {
+        layer: &'static layers::LayerDef,
+        style: layers::OverlayStyle,
+    },
+}
+
+impl LayerOverlay {
+    /// Default overlay mode for a given [`View`]: [`LayerOverlay::All`] on
+    /// [`View::Terrain`] so painted underground layers show up immediately in
+    /// editors and previews, and [`LayerOverlay::None`] on [`View::Biomes`].
+    pub const fn default_for_view(view: View) -> Self {
+        match view {
+            View::Terrain => LayerOverlay::All,
+            View::Biomes => LayerOverlay::None,
+        }
+    }
+
+    /// Returns the single-layer overlay for `layer`, if it defines an
+    /// [`layers::OverlayStyle`].
+    pub fn for_layer(layer: &'static layers::LayerDef) -> Option<Self> {
+        if layer.id == layers::RESOURCES.id {
+            Some(LayerOverlay::Resources)
+        } else if layer.id == layers::CAVERNS.id {
+            Some(LayerOverlay::Caverns)
+        } else {
+            layer
+                .overlay
+                .map(|style| LayerOverlay::Custom { layer, style })
+        }
+    }
+}
+
 /// Renders the dimension's tiled area. `scale` is blocks per pixel (≥1);
 /// it is increased automatically so that neither side exceeds `max_side`.
 /// Missing tiles are transparent.
@@ -98,8 +155,27 @@ pub fn render(dim: &Dimension, scale: u32, max_side: u32) -> Option<(Image, u32)
     render_view(dim, scale, max_side, View::Terrain)
 }
 
-/// Like [`render`], showing `view`.
+/// Like [`render`], showing `view` with its default layer overlays
+/// ([`LayerOverlay::default_for_view`]).
 pub fn render_view(dim: &Dimension, scale: u32, max_side: u32, view: View) -> Option<(Image, u32)> {
+    render_view_overlay(
+        dim,
+        scale,
+        max_side,
+        view,
+        LayerOverlay::default_for_view(view),
+    )
+}
+
+/// Like [`render_view`], explicitly choosing which [`LayerOverlay`] to draw on
+/// top of `view`.
+pub fn render_view_overlay(
+    dim: &Dimension,
+    scale: u32,
+    max_side: u32,
+    view: View,
+    overlay: LayerOverlay,
+) -> Option<(Image, u32)> {
     let extent = dim.extent()?;
     let (w, h) = (extent.width() as u32, extent.height() as u32);
     let scale = scale
@@ -112,7 +188,7 @@ pub fn render_view(dim: &Dimension, scale: u32, max_side: u32, view: View) -> Op
         for px in 0..iw {
             let x = extent.x0 + (px * scale) as i32;
             let y = extent.y0 + (py * scale) as i32;
-            if let Some(rgb) = column_colour(dim, x, y, scale as i32, view) {
+            if let Some(rgb) = column_colour(dim, x, y, scale as i32, view, overlay) {
                 let i = ((py * iw + px) * 4) as usize;
                 pixels[i..i + 3].copy_from_slice(&rgb);
                 pixels[i + 3] = 255;
@@ -142,13 +218,49 @@ pub fn render_tile_lod(dim: &Dimension, tx: i32, ty: i32, step: i32, out: &mut [
     render_tile_view(dim, tx, ty, step, View::Terrain, out)
 }
 
-/// Like [`render_tile_lod`], showing `view`.
+/// Like [`render_tile_lod`], showing `view` with its default layer overlays
+/// ([`LayerOverlay::default_for_view`]).
 pub fn render_tile_view(
     dim: &Dimension,
     tx: i32,
     ty: i32,
     step: i32,
     view: View,
+    out: &mut [u8],
+) -> bool {
+    render_tile_view_overlay(
+        dim,
+        tx,
+        ty,
+        step,
+        view,
+        LayerOverlay::default_for_view(view),
+        out,
+    )
+}
+
+/// Like [`render_tile_lod`], compositing the requested [`LayerOverlay`] onto
+/// the [`View::Terrain`] view.
+pub fn render_tile_lod_overlay(
+    dim: &Dimension,
+    tx: i32,
+    ty: i32,
+    step: i32,
+    overlay: LayerOverlay,
+    out: &mut [u8],
+) -> bool {
+    render_tile_view_overlay(dim, tx, ty, step, View::Terrain, overlay, out)
+}
+
+/// Like [`render_tile_view`], explicitly choosing which [`LayerOverlay`] to
+/// draw on top of `view`.
+pub fn render_tile_view_overlay(
+    dim: &Dimension,
+    tx: i32,
+    ty: i32,
+    step: i32,
+    view: View,
+    overlay: LayerOverlay,
     out: &mut [u8],
 ) -> bool {
     use crate::tile::TILE_SIZE;
@@ -158,19 +270,66 @@ pub fn render_tile_view(
     );
     let side = TILE_SIZE / step;
     assert_eq!(out.len(), (side * side * 4) as usize);
-    if dim.tile(tx, ty).is_none() {
+    let Some(tile) = dim.tile(tx, ty) else {
         return false;
-    }
+    };
+    let tile_overlay = narrow_overlay_for_tile(tile, overlay);
     for py in 0..side {
         for px in 0..side {
             let i = ((py * side + px) * 4) as usize;
             let (x, y) = (tx * TILE_SIZE + px * step, ty * TILE_SIZE + py * step);
-            let rgb = column_colour(dim, x, y, step, view).unwrap_or([0, 0, 0]);
+            let rgb = column_colour(dim, x, y, step, view, tile_overlay).unwrap_or([0, 0, 0]);
             out[i..i + 3].copy_from_slice(&rgb);
             out[i + 3] = 255;
         }
     }
     true
+}
+
+/// Skips per-pixel overlay lookups when a tile has no allocated data for the
+/// requested overlay layer(s).
+fn narrow_overlay_for_tile(tile: &crate::tile::Tile, overlay: LayerOverlay) -> LayerOverlay {
+    match overlay {
+        LayerOverlay::None => LayerOverlay::None,
+        LayerOverlay::All => {
+            if layers::OVERLAY_LAYERS
+                .iter()
+                .any(|layer| tile.has_layer_data(layer))
+            {
+                LayerOverlay::All
+            } else {
+                LayerOverlay::None
+            }
+        }
+        LayerOverlay::Resources => {
+            if tile.has_layer_data(layers::RESOURCES) {
+                LayerOverlay::Resources
+            } else {
+                LayerOverlay::None
+            }
+        }
+        LayerOverlay::Caverns => {
+            if tile.has_layer_data(layers::CAVERNS) {
+                LayerOverlay::Caverns
+            } else {
+                LayerOverlay::None
+            }
+        }
+        LayerOverlay::Layer(id) => {
+            if layers::find(id).is_some_and(|l| l.overlay.is_some() && tile.has_layer_data(l)) {
+                LayerOverlay::Layer(id)
+            } else {
+                LayerOverlay::None
+            }
+        }
+        LayerOverlay::Custom { layer, style } => {
+            if tile.has_layer_data(layer) {
+                LayerOverlay::Custom { layer, style }
+            } else {
+                LayerOverlay::None
+            }
+        }
+    }
 }
 
 /// The biome a column exports with: its painted biome, or WorldPainter's
@@ -192,68 +351,230 @@ pub fn column_biome(dim: &Dimension, x: i32, y: i32) -> Option<u8> {
     }))
 }
 
-fn column_colour(dim: &Dimension, x: i32, y: i32, step: i32, view: View) -> Option<[u8; 3]> {
+fn column_colour(
+    dim: &Dimension,
+    x: i32,
+    y: i32,
+    step: i32,
+    view: View,
+    overlay: LayerOverlay,
+) -> Option<[u8; 3]> {
     let height = dim.height_at(x, y)?;
     if dim.layer_value_at(layers::VOID, x, y) == Some(1) {
         return Some([0, 0, 0]);
     }
-    if view == View::Biomes {
-        let rgb = crate::biomes::colour(column_biome(dim, x, y)?).map(f32::from);
-        let west = dim.height_at(x - step, y).unwrap_or(height);
-        let north = dim.height_at(x, y - step).unwrap_or(height);
-        let shade =
-            (1.0 + ((height - west) + (height - north)) / step as f32 * 0.15).clamp(0.6, 1.4);
-        return Some(rgb.map(|c| (c * shade).clamp(0.0, 255.0) as u8));
-    }
-    let water = dim.water_level_at(x, y)?;
-    let frost = dim.layer_value_at(layers::FROST, x, y) == Some(1);
-    let int_height = crate::java_round(height);
-
-    let mut rgb = terrain_colour(dim.terrain_at(x, y)?).map(f32::from);
     // Hill shading from the north-west, like WorldPainter's default view.
     let west = dim.height_at(x - step, y).unwrap_or(height);
     let north = dim.height_at(x, y - step).unwrap_or(height);
     let shade = (1.0 + ((height - west) + (height - north)) / step as f32 * 0.15).clamp(0.6, 1.4);
-    rgb = rgb.map(|c| c * shade);
 
-    if water > int_height {
-        let lava = dim.layer_value_at(layers::FLOOD_WITH_LAVA, x, y) == Some(1);
-        let fluid: [f32; 3] = if lava {
-            [217.0, 106.0, 20.0]
-        } else {
-            [48.0, 92.0, 200.0]
-        };
-        let depth = (water - int_height) as f32;
-        let alpha = if lava {
-            1.0
-        } else {
-            (0.55 + depth * 0.03).min(0.92)
-        };
-        rgb = [0, 1, 2].map(|i| rgb[i] * (1.0 - alpha) + fluid[i] * alpha);
-        if frost && !lava {
-            rgb = rgb.map(|c| c * 0.3 + 200.0 * 0.7);
+    let mut rgb = match view {
+        View::Biomes => {
+            crate::biomes::colour(column_biome(dim, x, y)?).map(|c| f32::from(c) * shade)
         }
-    } else {
-        // Forests darken towards their foliage colour with density.
-        let deciduous = dim.layer_value_at(layers::DECIDUOUS, x, y).unwrap_or(0) as f32 / 15.0;
-        let pine = dim.layer_value_at(layers::PINE, x, y).unwrap_or(0) as f32 / 15.0;
-        for (amount, foliage) in [(deciduous, [38.0, 110.0, 40.0]), (pine, [30.0, 72.0, 46.0])] {
-            let a = amount * 0.75;
-            if a > 0.0 {
-                rgb = [0, 1, 2].map(|i| rgb[i] * (1.0 - a) + foliage[i] * shade * a);
+        View::Terrain => {
+            let water = dim.water_level_at(x, y)?;
+            let frost = dim.layer_value_at(layers::FROST, x, y) == Some(1);
+            let int_height = crate::java_round(height);
+
+            let mut rgb = terrain_colour(dim.terrain_at(x, y)?).map(|c| f32::from(c) * shade);
+
+            if water > int_height {
+                let lava = dim.layer_value_at(layers::FLOOD_WITH_LAVA, x, y) == Some(1);
+                let fluid: [f32; 3] = if lava {
+                    [217.0, 106.0, 20.0]
+                } else {
+                    [48.0, 92.0, 200.0]
+                };
+                let depth = (water - int_height) as f32;
+                let alpha = if lava {
+                    1.0
+                } else {
+                    (0.55 + depth * 0.03).min(0.92)
+                };
+                rgb = [0, 1, 2].map(|i| rgb[i] * (1.0 - alpha) + fluid[i] * alpha);
+                if frost && !lava {
+                    rgb = rgb.map(|c| c * 0.3 + 200.0 * 0.7);
+                }
+            } else {
+                // Forests darken towards their foliage colour with density.
+                let deciduous =
+                    dim.layer_value_at(layers::DECIDUOUS, x, y).unwrap_or(0) as f32 / 15.0;
+                let pine = dim.layer_value_at(layers::PINE, x, y).unwrap_or(0) as f32 / 15.0;
+                for (amount, foliage) in
+                    [(deciduous, [38.0, 110.0, 40.0]), (pine, [30.0, 72.0, 46.0])]
+                {
+                    let a = amount * 0.75;
+                    if a > 0.0 {
+                        rgb = [0, 1, 2].map(|i| rgb[i] * (1.0 - a) + foliage[i] * shade * a);
+                    }
+                }
+                if frost {
+                    rgb = rgb.map(|c| c * 0.2 + 245.0 * 0.8);
+                }
+            }
+            rgb
+        }
+    };
+
+    if overlay != LayerOverlay::None {
+        // Clamp base colour before compositing overlays so bright hill-shaded
+        // slopes (e.g. snow) still show crisp overlay tints.
+        rgb = rgb.map(|c| c.clamp(0.0, 255.0));
+        apply_overlays(&mut rgb, dim, x, y, step, overlay);
+    }
+
+    Some(rgb.map(|c| c.clamp(0.0, 255.0) as u8))
+}
+
+fn apply_overlays(
+    rgb: &mut [f32; 3],
+    dim: &Dimension,
+    x: i32,
+    y: i32,
+    step: i32,
+    overlay: LayerOverlay,
+) {
+    match overlay {
+        LayerOverlay::None => {}
+        LayerOverlay::All => {
+            for layer in layers::OVERLAY_LAYERS {
+                if let Some(style) = layer.overlay {
+                    apply_layer_overlay(rgb, dim, x, y, step, layer, style);
+                }
             }
         }
-        if frost {
-            rgb = rgb.map(|c| c * 0.2 + 245.0 * 0.8);
+        LayerOverlay::Resources => {
+            if let Some(style) = layers::RESOURCES.overlay {
+                apply_layer_overlay(rgb, dim, x, y, step, layers::RESOURCES, style);
+            }
+        }
+        LayerOverlay::Caverns => {
+            if let Some(style) = layers::CAVERNS.overlay {
+                apply_layer_overlay(rgb, dim, x, y, step, layers::CAVERNS, style);
+            }
+        }
+        LayerOverlay::Layer(id) => {
+            if let Some(layer) = layers::find(id) {
+                if let Some(style) = layer.overlay {
+                    apply_layer_overlay(rgb, dim, x, y, step, layer, style);
+                }
+            }
+        }
+        LayerOverlay::Custom { layer, style } => {
+            apply_layer_overlay(rgb, dim, x, y, step, layer, style);
         }
     }
-    Some(rgb.map(|c| c.clamp(0.0, 255.0) as u8))
+}
+
+/// Composites one painted layer overlay onto `rgb`.
+///
+/// Only non-default per-column values are drawn, so unpainted columns remain
+/// untouched even when global export levels (such as `dim.resources_level`)
+/// are non-zero.
+fn apply_layer_overlay(
+    rgb: &mut [f32; 3],
+    dim: &Dimension,
+    x: i32,
+    y: i32,
+    step: i32,
+    layer: &layers::LayerDef,
+    style: layers::OverlayStyle,
+) {
+    let Some(value) = dim.layer_value_at(layer, x, y) else {
+        return;
+    };
+    if value == layer.default {
+        return;
+    }
+
+    let frac = match layer.size {
+        layers::DataSize::Bit => 1.0,
+        layers::DataSize::Nibble => value.min(15) as f32 / 15.0,
+        layers::DataSize::Byte => value as f32 / 255.0,
+    };
+
+    // Sample-grid coordinates keep stipple and hatch patterns crisp and
+    // tile-seamless across every LOD step (1, 2, 4, 8, 16, ...).
+    let sx = x.div_euclid(step);
+    let sy = y.div_euclid(step);
+
+    let alpha = match style.pattern {
+        layers::OverlayPattern::Stipple => {
+            // 4×4 Bayer-ordered stipple: higher values increase both fleck
+            // density (2..=10 of 16 pixels) and opacity while keeping a subtle
+            // base wash so even 1-block dabs remain visible.
+            const BAYER_4X4: [[u8; 4]; 4] =
+                [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+            let mx = sx.rem_euclid(4) as usize;
+            let my = sy.rem_euclid(4) as usize;
+            let threshold = 2 + (frac * 8.0).round() as u8;
+            if BAYER_4X4[my][mx] < threshold {
+                0.50 + 0.40 * frac
+            } else {
+                0.14 + 0.28 * frac
+            }
+        }
+        layers::OverlayPattern::DiagonalHatch => {
+            // NE-SW diagonal hatch stripes; values >= 8 thicken from 1px to
+            // 2px per 5px period so dense cavern areas stand out immediately.
+            let band = (sx + sy).rem_euclid(5);
+            let stripe_width = if frac >= 0.5 { 2 } else { 1 };
+            if band < stripe_width {
+                0.50 + 0.40 * frac
+            } else {
+                0.14 + 0.28 * frac
+            }
+        }
+        layers::OverlayPattern::CrossHatch => {
+            let hit = (sx + sy).rem_euclid(6) == 0 || (sx - sy).rem_euclid(6) == 0;
+            if hit {
+                0.55 + 0.35 * frac
+            } else {
+                0.12 + 0.20 * frac
+            }
+        }
+        layers::OverlayPattern::SolidTint => 0.25 + 0.50 * frac,
+    };
+
+    let colour = style.colour.map(f32::from);
+    for i in 0..3 {
+        rgb[i] = rgb[i] * (1.0 - alpha) + colour[i] * alpha;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dimension::DimensionKind;
     use crate::generate::{generate, GenerateOptions};
+    use crate::tile::TILE_SIZE;
+
+    /// Builds a flat single-tile grass dimension at y = 64 with Overworld
+    /// defaults (`resources_level = 8`, `caverns_level = 0`).
+    fn flat_overworld_tile() -> Dimension {
+        let mut dim = Dimension::new(DimensionKind::Overworld, -64, 320, 42);
+        let tile = dim.ensure_tile(0, 0);
+        for y in 0..TILE_SIZE {
+            for x in 0..TILE_SIZE {
+                tile.set_height(x, y, 64.0);
+                tile.set_terrain(x, y, Terrain::Grass);
+                tile.set_water_level(x, y, 0);
+            }
+        }
+        dim
+    }
+
+    fn pixel_rgb(buf: &[u8], side: i32, px: i32, py: i32) -> [u8; 3] {
+        let i = ((py * side + px) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    }
+
+    fn rgb_l1_distance(a: [u8; 3], b: [u8; 3]) -> u32 {
+        (0..3)
+            .map(|i| (a[i] as i32 - b[i] as i32).unsigned_abs())
+            .sum()
+    }
 
     #[test]
     fn renders_png() {
@@ -268,5 +589,334 @@ mod tests {
         assert_eq!((img.width, img.height), (128, 64));
         let png = img.to_png().unwrap();
         assert_eq!(&png[1..4], b"PNG");
+    }
+
+    #[test]
+    fn unpainted_global_levels_do_not_tint_terrain() {
+        let mut dim = flat_overworld_tile();
+        assert_eq!(dim.resources_level, 8);
+        dim.caverns_level = 10;
+
+        let mut none = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+        let mut all = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+        let mut ores = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+        let mut caverns = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::None,
+            &mut none
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::All,
+            &mut all
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::Resources,
+            &mut ores
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::Caverns,
+            &mut caverns
+        ));
+
+        assert_eq!(none, all);
+        assert_eq!(none, ores);
+        assert_eq!(none, caverns);
+    }
+
+    #[test]
+    fn resources_overlay_alters_painted_pixels_and_scales_with_intensity() {
+        let mut dim = flat_overworld_tile();
+        // Paint low (1), default (8), and max (15) Resources patches.
+        for y in 0..16 {
+            for x in 0..16 {
+                dim.set_layer_value_at(layers::RESOURCES, x, y, 1);
+                dim.set_layer_value_at(layers::RESOURCES, x + 32, y, 8);
+                dim.set_layer_value_at(layers::RESOURCES, x + 64, y, 15);
+            }
+        }
+
+        let mut base = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+        let mut ores = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+        let mut default_tile = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::None,
+            &mut base
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::Resources,
+            &mut ores
+        ));
+        assert!(render_tile(&dim, 0, 0, &mut default_tile));
+
+        // Default terrain render includes painted Resources immediately.
+        assert_eq!(ores, default_tile);
+
+        // Unpainted area remains untouched.
+        assert_eq!(
+            pixel_rgb(&base, TILE_SIZE, 100, 100),
+            pixel_rgb(&ores, TILE_SIZE, 100, 100)
+        );
+
+        let avg_delta = |x0: i32| -> f32 {
+            let mut sum = 0u32;
+            for y in 0..16 {
+                for x in x0..x0 + 16 {
+                    let b = pixel_rgb(&base, TILE_SIZE, x, y);
+                    let o = pixel_rgb(&ores, TILE_SIZE, x, y);
+                    // Warm gold/amber shifts grass towards higher red and lower blue.
+                    assert!(
+                        o[0] > b[0],
+                        "expected warmer red at ({x},{y}): {b:?} -> {o:?}"
+                    );
+                    assert!(
+                        o[2] < b[2],
+                        "expected lower blue at ({x},{y}): {b:?} -> {o:?}"
+                    );
+                    sum += rgb_l1_distance(b, o);
+                }
+            }
+            sum as f32 / 256.0
+        };
+
+        let d1 = avg_delta(0);
+        let d8 = avg_delta(32);
+        let d15 = avg_delta(64);
+        assert!(d1 > 20.0, "even strength 1 should be clearly visible: {d1}");
+        assert!(d8 > d1, "strength 8 ({d8}) should exceed strength 1 ({d1})");
+        assert!(
+            d15 > d8,
+            "strength 15 ({d15}) should exceed strength 8 ({d8})"
+        );
+
+        // Stipple pattern produces distinct fleck vs wash pixels inside a patch.
+        assert_ne!(
+            pixel_rgb(&ores, TILE_SIZE, 32, 0),
+            pixel_rgb(&ores, TILE_SIZE, 33, 0)
+        );
+    }
+
+    #[test]
+    fn caverns_overlay_alters_pixels_and_separates_from_resources() {
+        let mut dim = flat_overworld_tile();
+        // Resources-only patch, Caverns-only patch, and an overlap patch.
+        for y in 0..16 {
+            for x in 0..16 {
+                dim.set_layer_value_at(layers::RESOURCES, x, y, 8);
+                dim.set_layer_value_at(layers::CAVERNS, x + 32, y, 8);
+                dim.set_layer_value_at(layers::RESOURCES, x + 64, y, 8);
+                dim.set_layer_value_at(layers::CAVERNS, x + 64, y, 8);
+            }
+        }
+
+        let len = (TILE_SIZE * TILE_SIZE * 4) as usize;
+        let (mut base, mut only_res, mut only_cav, mut all) = (
+            vec![0u8; len],
+            vec![0u8; len],
+            vec![0u8; len],
+            vec![0u8; len],
+        );
+
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::None,
+            &mut base
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::Resources,
+            &mut only_res
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::Caverns,
+            &mut only_cav
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::All,
+            &mut all
+        ));
+
+        // Caverns-only overlay leaves Resources-only patch untouched and alters Caverns patch.
+        assert_eq!(
+            pixel_rgb(&base, TILE_SIZE, 4, 4),
+            pixel_rgb(&only_cav, TILE_SIZE, 4, 4)
+        );
+        // Resources-only overlay leaves Caverns-only patch untouched.
+        assert_eq!(
+            pixel_rgb(&base, TILE_SIZE, 36, 4),
+            pixel_rgb(&only_res, TILE_SIZE, 36, 4)
+        );
+
+        // Caverns shifts grass toward vivid magenta/crimson: red & blue up, green down.
+        for y in 0..16 {
+            for x in 32..48 {
+                let b = pixel_rgb(&base, TILE_SIZE, x, y);
+                let c = pixel_rgb(&only_cav, TILE_SIZE, x, y);
+                assert!(c[0] > b[0], "expected higher red at ({x},{y})");
+                assert!(c[1] < b[1], "expected lower green at ({x},{y})");
+                assert!(c[2] > b[2], "expected higher blue at ({x},{y})");
+            }
+        }
+
+        // Diagonal hatch produces stripe vs wash contrast along x.
+        assert_ne!(
+            pixel_rgb(&only_cav, TILE_SIZE, 35, 0),
+            pixel_rgb(&only_cav, TILE_SIZE, 37, 0)
+        );
+
+        // Overlap with All differs from either single-layer overlay alone.
+        let overlap_res = pixel_rgb(&only_res, TILE_SIZE, 64, 0);
+        let overlap_cav = pixel_rgb(&only_cav, TILE_SIZE, 64, 0);
+        let overlap_all = pixel_rgb(&all, TILE_SIZE, 64, 0);
+        assert_ne!(overlap_all, overlap_res);
+        assert_ne!(overlap_all, overlap_cav);
+    }
+
+    #[test]
+    fn overlays_stay_crisp_at_coarse_lod_and_in_render_view_overlay() {
+        let mut dim = flat_overworld_tile();
+        for y in 0..TILE_SIZE {
+            for x in 0..TILE_SIZE {
+                dim.set_layer_value_at(layers::CAVERNS, x, y, 10);
+            }
+        }
+
+        // At step = 4 (32×32 texels), the diagonal hatch must still alternate
+        // stripe and wash pixels instead of collapsing to a solid colour.
+        let step = 4;
+        let side = TILE_SIZE / step;
+        let mut lod = vec![0u8; (side * side * 4) as usize];
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            step,
+            LayerOverlay::Caverns,
+            &mut lod
+        ));
+        assert_ne!(pixel_rgb(&lod, side, 0, 0), pixel_rgb(&lod, side, 2, 0));
+
+        // render_view_overlay respects explicit overlay on both Terrain and Biomes views.
+        let (biome_default, _) = render_view(&dim, 4, 128, View::Biomes).unwrap();
+        let (biome_none, _) =
+            render_view_overlay(&dim, 4, 128, View::Biomes, LayerOverlay::None).unwrap();
+        let (biome_cav, _) =
+            render_view_overlay(&dim, 4, 128, View::Biomes, LayerOverlay::Caverns).unwrap();
+        assert_eq!(biome_default.pixels, biome_none.pixels);
+        assert_ne!(biome_none.pixels, biome_cav.pixels);
+    }
+
+    #[test]
+    fn extensible_layer_by_id_and_custom_overlay() {
+        static READ_ONLY: layers::LayerDef = layers::LayerDef {
+            id: "ReadOnly",
+            description: "protected columns not modified on merge",
+            size: layers::DataSize::Bit,
+            default: 0,
+            overlay: Some(layers::OverlayStyle {
+                colour: [0x20, 0x20, 0x20],
+                pattern: layers::OverlayPattern::CrossHatch,
+            }),
+        };
+
+        let mut dim = flat_overworld_tile();
+        for y in 0..16 {
+            for x in 0..16 {
+                dim.set_layer_value_at(layers::RESOURCES, x, y, 12);
+                dim.set_layer_value_at(&READ_ONLY, x + 16, y, 1);
+            }
+        }
+
+        let len = (TILE_SIZE * TILE_SIZE * 4) as usize;
+        let (mut by_enum, mut by_id, mut base, mut custom) = (
+            vec![0u8; len],
+            vec![0u8; len],
+            vec![0u8; len],
+            vec![0u8; len],
+        );
+
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::Resources,
+            &mut by_enum
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::Layer("Resources"),
+            &mut by_id
+        ));
+        assert_eq!(by_enum, by_id);
+
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::None,
+            &mut base
+        ));
+        let custom_overlay = LayerOverlay::for_layer(&READ_ONLY).unwrap();
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            custom_overlay,
+            &mut custom
+        ));
+        // Custom layer darkens its painted patch and leaves unpainted columns untouched.
+        assert_ne!(
+            pixel_rgb(&base, TILE_SIZE, 18, 0),
+            pixel_rgb(&custom, TILE_SIZE, 18, 0)
+        );
+        assert_eq!(
+            pixel_rgb(&base, TILE_SIZE, 4, 4),
+            pixel_rgb(&custom, TILE_SIZE, 4, 4)
+        );
     }
 }
