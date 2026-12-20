@@ -1,9 +1,9 @@
 //! The map view: camera, tile textures and overlays.
 
+use crate::icons::{self, Icon};
 use crate::theme;
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, TextureHandle,
-    TextureOptions, Vec2,
+    self, pos2, vec2, Color32, Painter, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use groundwork_core::{render, Dimension, Extent, TILE_SIZE};
 use std::collections::{HashMap, HashSet};
@@ -271,11 +271,10 @@ impl MapView {
         }
         painter.circle_filled(p, 11.0, Color32::from_black_alpha(150));
         painter.circle_stroke(p, 11.0, Stroke::new(2.0f32, theme::ACCENT));
-        painter.text(
-            p,
-            Align2::CENTER_CENTER,
-            "⚑",
-            FontId::proportional(13.0),
+        icons::paint(
+            painter,
+            Rect::from_center_size(p, vec2(12.0, 12.0)),
+            Icon::Spawn,
             theme::ACCENT,
         );
     }

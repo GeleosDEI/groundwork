@@ -1,17 +1,24 @@
 //! Custom pickers with colour swatches and search.
 
+use crate::icons::{self, Icon};
 use crate::theme;
-use eframe::egui::{self, vec2, Align2, Color32, FontId, Rounding, Sense, Stroke};
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, FontId, Rect, Rounding, Sense, Stroke, Vec2,
+};
 use groundwork_core::render::terrain_colour;
 use groundwork_core::terrain::Fidelity;
 use groundwork_core::{biomes, Terrain};
 
 fn search_box(ui: &mut egui::Ui, filter: &mut String, hint: &str) {
-    ui.add(
-        egui::TextEdit::singleline(filter)
-            .hint_text(format!("🔍 {hint}"))
-            .desired_width(f32::INFINITY),
-    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        icons::draw_inline(ui, Icon::Search, 14.0, theme::MUTED);
+        ui.add(
+            egui::TextEdit::singleline(filter)
+                .hint_text(hint)
+                .desired_width(ui.available_width()),
+        );
+    });
 }
 
 /// One selectable row: optional swatch, label, trailing note.
@@ -153,9 +160,13 @@ pub fn biome_picker(ui: &mut egui::Ui, selected: &mut u8, filter: &mut String) {
     search_box(ui, filter, "Search biomes");
     let needle = filter.trim().to_lowercase();
     let is_selected = |e: &biomes::Entry| current == Some(e.minecraft_id);
+    // Tall inner list (doubled from 380px to 760px max) with a generous
+    // min_scrolled_height so the outer inspector ScrollArea cannot crush it
+    // down to a tiny strip on standard 900p/1080p viewports.
     egui::ScrollArea::vertical()
         .id_salt("biomes")
-        .max_height(380.0)
+        .min_scrolled_height(420.0)
+        .max_height(760.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -220,6 +231,76 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
                 .selected(*value == option)
                 .min_size(vec2(width, 28.0));
             if ui.add(button).clicked() {
+                *value = option;
+            }
+        }
+    });
+}
+
+/// A row of mutually exclusive pill buttons with procedural vector icons.
+pub fn segmented_icons<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: &[(T, Icon, &str)],
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let width =
+            (ui.available_width() - 4.0 * (options.len() as f32 - 1.0)) / options.len() as f32;
+        let font = FontId::proportional(13.0);
+        let icon_size = 13.0;
+        let gap = 5.0;
+        for &(option, icon, label) in options {
+            let selected = *value == option;
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+            if ui.is_rect_visible(rect) {
+                let (fill, stroke, fg) = if selected {
+                    (
+                        theme::ACCENT_DIM,
+                        Stroke::new(1.0_f32, theme::ACCENT),
+                        Color32::WHITE,
+                    )
+                } else if response.hovered() {
+                    (
+                        theme::CONTROL_HOVER,
+                        Stroke::new(1.0_f32, Color32::from_rgb(0x3a, 0x41, 0x50)),
+                        Color32::WHITE,
+                    )
+                } else {
+                    (
+                        theme::CONTROL,
+                        Stroke::new(1.0_f32, theme::BORDER),
+                        theme::TEXT,
+                    )
+                };
+                ui.painter().rect(rect, Rounding::same(8.0), fill, stroke);
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(label.to_owned(), font.clone(), fg);
+                let content_w = icon_size + gap + galley.size().x;
+                let start_x = rect.center().x - content_w * 0.5;
+                let icon_rect = Rect::from_center_size(
+                    pos2(start_x + icon_size * 0.5, rect.center().y),
+                    Vec2::splat(icon_size),
+                );
+                icons::paint(
+                    ui.painter(),
+                    icon_rect,
+                    icon,
+                    if selected { theme::ACCENT } else { fg },
+                );
+                ui.painter().text(
+                    pos2(icon_rect.right() + gap, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    font.clone(),
+                    fg,
+                );
+            }
+            if response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 *value = option;
             }
         }

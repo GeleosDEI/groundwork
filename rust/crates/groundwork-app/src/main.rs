@@ -6,6 +6,7 @@
 mod app;
 mod canvas;
 mod dialogs;
+mod icons;
 mod theme;
 mod tools;
 mod widgets;

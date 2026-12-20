@@ -2,6 +2,7 @@
 
 use crate::canvas::{MapView, Overlay};
 use crate::dialogs::{self, Dialog, ExportForm, NewWorldForm, Outcome, PendingAction};
+use crate::icons::{self, Icon};
 use crate::theme;
 use crate::tools::{self, Brush, BrushShape, PaintSettings, StrokeState, Tool};
 use crate::widgets;
@@ -182,6 +183,7 @@ impl App {
         match action {
             PendingAction::New => self.dialog = Some(Dialog::NewWorld(NewWorldForm::default())),
             PendingAction::Open => self.open(),
+            PendingAction::ImportHeightMap(form) => self.import_height_map(&form),
             PendingAction::Quit => self.allow_close = true,
         }
     }
@@ -240,7 +242,10 @@ impl App {
             _ => {
                 let picked = rfd::FileDialog::new()
                     .add_filter("Groundwork world", &["gwork"])
-                    .set_file_name(format!("{}.gwork", doc.world.name))
+                    .set_file_name(format!(
+                        "{}.gwork",
+                        dialogs::sanitize_filename(&doc.world.name)
+                    ))
                     .save_file();
                 match picked {
                     Some(p) => p,
@@ -324,7 +329,10 @@ impl App {
         let Some(doc) = self.doc.as_ref() else { return };
         let Some(path) = rfd::FileDialog::new()
             .add_filter("PNG image", &["png"])
-            .set_file_name(format!("{} heights.png", doc.world.name))
+            .set_file_name(format!(
+                "{} heights.png",
+                dialogs::sanitize_filename(&doc.world.name)
+            ))
             .save_file()
         else {
             return;
@@ -420,7 +428,10 @@ impl App {
                 doc.dirty = true;
                 self.toast(
                     ToastKind::Success,
-                    format!("Eroded {changed} columns in {seconds:.1}s. Ctrl+Z undoes it."),
+                    format!(
+                        "Eroded {changed} columns in {seconds:.1}s. {}+Z undoes it.",
+                        theme::CMD_KEY
+                    ),
                 );
             }
             Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
@@ -526,6 +537,7 @@ impl App {
     // ------------------------------------------------------------ panels --
 
     fn top_bar(&mut self, ctx: &egui::Context) {
+        let cmd = theme::CMD_KEY;
         egui::TopBottomPanel::top("top")
             .exact_height(52.0)
             .frame(
@@ -535,30 +547,46 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("◆").size(20.0).color(theme::ACCENT));
+                    icons::draw_inline(ui, Icon::Brand, 20.0, theme::ACCENT);
                     ui.label(RichText::new("Groundwork").size(17.0).strong());
                     ui.add_space(16.0);
-                    if ui
-                        .button("+  New")
-                        .on_hover_text("New world (Ctrl+N)")
+                    if icons::icon_button(ui, Icon::New, "New", false)
+                        .on_hover_text(format!("New world ({cmd}+N)"))
                         .clicked()
                     {
                         self.request(PendingAction::New);
                     }
-                    if ui
-                        .button("📂 Open")
-                        .on_hover_text("Open (Ctrl+O)")
+                    if icons::icon_button(ui, Icon::Open, "Open", false)
+                        .on_hover_text(format!("Open ({cmd}+O)"))
                         .clicked()
                     {
                         self.request(PendingAction::Open);
                     }
                     let has_doc = self.doc.is_some();
                     if ui
-                        .add_enabled(has_doc, egui::Button::new("💾 Save"))
-                        .on_hover_text("Save (Ctrl+S)")
+                        .add_enabled_ui(has_doc, |ui| {
+                            icons::icon_button(ui, Icon::Save, "Save", false)
+                        })
+                        .inner
+                        .on_hover_text(format!("Save ({cmd}+S)"))
                         .clicked()
                     {
                         self.save(false);
+                    }
+                    let world_open = matches!(self.dialog, Some(Dialog::World));
+                    if ui
+                        .add_enabled_ui(has_doc, |ui| {
+                            icons::icon_button(ui, Icon::World, "World", world_open)
+                        })
+                        .inner
+                        .on_hover_text("World settings, height map, and erosion")
+                        .clicked()
+                    {
+                        self.dialog = if world_open {
+                            None
+                        } else {
+                            Some(Dialog::World)
+                        };
                     }
                     if let Some(doc) = &self.doc {
                         ui.add_space(12.0);
@@ -572,10 +600,10 @@ impl App {
                         let can_export = has_doc && !exporting;
                         let export = ui
                             .add_enabled_ui(can_export, |ui| {
-                                theme::primary_button(ui, "⛏  Export to Minecraft")
+                                icons::primary_icon_button(ui, Icon::Export, "Export to Minecraft")
                             })
                             .inner
-                            .on_hover_text("Ctrl+E");
+                            .on_hover_text(format!("{cmd}+E"));
                         if export.clicked() {
                             if let Some(doc) = &self.doc {
                                 self.dialog =
@@ -588,15 +616,35 @@ impl App {
                             .as_ref()
                             .map_or((false, false), |d| (!d.redo.is_empty(), !d.undo.is_empty()));
                         if ui
-                            .add_enabled(can_redo, egui::Button::new("↷"))
-                            .on_hover_text("Redo (Ctrl+Shift+Z)")
+                            .add_enabled_ui(can_redo, |ui| {
+                                icons::square_icon_button(
+                                    ui,
+                                    Icon::Redo,
+                                    15.0,
+                                    vec2(32.0, 30.0),
+                                    8.0,
+                                    false,
+                                )
+                            })
+                            .inner
+                            .on_hover_text(format!("Redo ({cmd}+Shift+Z)"))
                             .clicked()
                         {
                             self.redo();
                         }
                         if ui
-                            .add_enabled(can_undo, egui::Button::new("↶"))
-                            .on_hover_text("Undo (Ctrl+Z)")
+                            .add_enabled_ui(can_undo, |ui| {
+                                icons::square_icon_button(
+                                    ui,
+                                    Icon::Undo,
+                                    15.0,
+                                    vec2(32.0, 30.0),
+                                    8.0,
+                                    false,
+                                )
+                            })
+                            .inner
+                            .on_hover_text(format!("Undo ({cmd}+Z)"))
                             .clicked()
                         {
                             self.undo();
@@ -625,17 +673,18 @@ impl App {
                             ui.add_space(4.0);
                         }
                         let selected = self.tool == tool;
-                        let text = RichText::new(tool.icon()).size(20.0).color(if selected {
-                            theme::ACCENT
-                        } else {
-                            theme::TEXT
-                        });
-                        let button = egui::Button::new(text)
-                            .selected(selected)
-                            .min_size(vec2(46.0, 46.0))
-                            .rounding(10.0);
                         let tip = format!("{}  ({})\n{}", tool.name(), i + 1, tool.hint());
-                        if ui.add(button).on_hover_text(tip).clicked() {
+                        if icons::square_icon_button(
+                            ui,
+                            tool.icon(),
+                            22.0,
+                            vec2(46.0, 46.0),
+                            10.0,
+                            selected,
+                        )
+                        .on_hover_text(tip)
+                        .clicked()
+                        {
                             self.tool = tool;
                         }
                     }
@@ -656,11 +705,10 @@ impl App {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("{}  {}", self.tool.icon(), self.tool.name()))
-                                .heading()
-                                .strong(),
-                        );
+                        ui.horizontal(|ui| {
+                            icons::draw_inline(ui, self.tool.icon(), 20.0, theme::ACCENT);
+                            ui.label(RichText::new(self.tool.name()).heading().strong());
+                        });
                         ui.label(RichText::new(self.tool.hint()).color(theme::MUTED));
                         ui.add_space(6.0);
 
@@ -709,10 +757,14 @@ impl App {
                                     ],
                                 );
                                 ui.label(RichText::new("Shape").small().color(theme::MUTED));
-                                widgets::segmented(
+                                widgets::segmented_icons(
                                     ui,
                                     &mut self.brush.shape,
-                                    &[(BrushShape::Round, "● Round"), (BrushShape::Square, "■ Square"), (BrushShape::Organic, "☁ Organic")],
+                                    &[
+                                        (BrushShape::Round, Icon::ShapeRound, "Round"),
+                                        (BrushShape::Square, Icon::ShapeSquare, "Square"),
+                                        (BrushShape::Organic, Icon::ShapeOrganic, "Organic"),
+                                    ],
                                 );
                                 ui.label(
                                     RichText::new("[ and ] change the size")
@@ -737,21 +789,61 @@ impl App {
                             }
                             Tool::Layer => {
                                 theme::card(ui, "Layer", |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
                                     for (i, layer) in layers::ALL.iter().enumerate() {
-                                        let label = match layer.id {
-                                            "Frost" => "❄  Frost — snow and ice",
-                                            "Void" => "⬛  Void — remove everything",
-                                            "FloodWithLava" => "🔥  Lava instead of water",
-                                            "Deciduous" => "🌳  Deciduous forest — oak, birch",
-                                            "Pine" => "🌲  Pine forest — spruce",
-                                            "Resources" => "💎  Ores — underground pockets",
-                                            "Caverns" => "🕳  Caverns — underground caves",
-                                            _ => "🌿  Biome",
+                                        let (icon, color, label) = match layer.id {
+                                            "Frost" => (
+                                                Icon::Frost,
+                                                egui::Color32::from_rgb(0x93, 0xc5, 0xfd),
+                                                "Frost — snow and ice",
+                                            ),
+                                            "Void" => (
+                                                Icon::Void,
+                                                theme::MUTED,
+                                                "Void — remove everything",
+                                            ),
+                                            "FloodWithLava" => (
+                                                Icon::Lava,
+                                                egui::Color32::from_rgb(0xfb, 0x92, 0x3c),
+                                                "Lava instead of water",
+                                            ),
+                                            "Deciduous" => (
+                                                Icon::Deciduous,
+                                                egui::Color32::from_rgb(0x4a, 0xde, 0x80),
+                                                "Deciduous forest — oak, birch",
+                                            ),
+                                            "Pine" => (
+                                                Icon::Pine,
+                                                egui::Color32::from_rgb(0x2d, 0xd4, 0xbf),
+                                                "Pine forest — spruce",
+                                            ),
+                                            "Resources" => (
+                                                Icon::Ores,
+                                                egui::Color32::from_rgb(0xfb, 0xbf, 0x24),
+                                                "Ores — underground pockets",
+                                            ),
+                                            "Caverns" => (
+                                                Icon::Caverns,
+                                                egui::Color32::from_rgb(0xe8, 0x79, 0xf9),
+                                                "Caverns — underground caves",
+                                            ),
+                                            _ => (Icon::Biome, theme::ACCENT, "Biome"),
                                         };
-                                        let chosen = ui.selectable_value(&mut self.paint.layer, i, label).clicked();
-                                        // Biomes are invisible in the terrain view, so show them.
-                                        if chosen && layer.id == layers::BIOME.id {
-                                            self.view.view = groundwork_core::render::View::Biomes;
+                                        let chosen = icons::icon_selectable(
+                                            ui,
+                                            self.paint.layer == i,
+                                            icon,
+                                            Some(color),
+                                            label,
+                                        )
+                                        .clicked();
+                                        if chosen {
+                                            self.paint.layer = i;
+                                            // Biomes are invisible in the terrain view, so show them.
+                                            if layer.id == layers::BIOME.id {
+                                                self.view.view =
+                                                    groundwork_core::render::View::Biomes;
+                                            }
                                         }
                                     }
                                 });
@@ -812,134 +904,208 @@ impl App {
                                             }
                                         }
                                     });
-                                    widgets::segmented(
+                                    widgets::segmented_icons(
                                         ui,
                                         &mut self.paint.lava,
-                                        &[(false, "💧 Water"), (true, "🔥 Lava")],
+                                        &[
+                                            (false, Icon::Water, "Water"),
+                                            (true, Icon::Lava, "Lava"),
+                                        ],
                                     );
                                 });
                             }
                             _ => {}
                         }
-
-                        let (mut import_heights, mut export_heights) = (false, false);
-                        let mut erode_all = false;
-                        let mut erode_amount = self.erode_amount;
-                        let eroding = self.erode_job.is_some();
-                        if let Some(doc) = self.doc.as_mut() {
-                            ui.add_space(6.0);
-                            theme::card(ui, "World", |ui| {
-                                let w = &mut doc.world;
-                                let mut changed = false;
-                                egui::Grid::new("world_grid")
-                                    .num_columns(2)
-                                    .spacing([12.0, 8.0])
-                                    .show(ui, |ui| {
-                                        ui.label("Name");
-                                        changed |= ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut w.name)
-                                                    .desired_width(f32::INFINITY),
-                                            )
-                                            .changed();
-                                        ui.end_row();
-                                        ui.label("Mode");
-                                        egui::ComboBox::from_id_salt("game_mode")
-                                            .selected_text(format!("{:?}", w.game_mode))
-                                            .width(160.0)
-                                            .show_ui(ui, |ui| {
-                                                for mode in [
-                                                    GameMode::Survival,
-                                                    GameMode::Creative,
-                                                    GameMode::Adventure,
-                                                    GameMode::Spectator,
-                                                    GameMode::Hardcore,
-                                                ] {
-                                                    changed |= ui
-                                                        .selectable_value(
-                                                            &mut w.game_mode,
-                                                            mode,
-                                                            format!("{mode:?}"),
-                                                        )
-                                                        .changed();
-                                                }
-                                            });
-                                        ui.end_row();
-                                        ui.label("Spawn");
-                                        ui.label(format!("{}, {}", w.spawn.0, w.spawn.1));
-                                        ui.end_row();
-                                    });
-                                changed |=
-                                    ui.checkbox(&mut w.allow_cheats, "Allow cheats").changed();
-                                changed |= ui
-                                    .checkbox(&mut w.map_features, "Structures outside the map")
-                                    .changed();
-                            if let Some(d) = w.dimension_mut(OVERWORLD) {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("Everywhere underground").small().color(theme::MUTED));
-                                ui.horizontal(|ui| {
-                                    ui.add_sized([60.0, 20.0], egui::Label::new("Ores"));
-                                    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(60.0);
-                                    changed |= ui.add(egui::Slider::new(&mut d.resources_level, 0..=15)).changed();
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.add_sized([60.0, 20.0], egui::Label::new("Caverns"));
-                                    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(60.0);
-                                    changed |= ui.add(egui::Slider::new(&mut d.caverns_level, 0..=15)).changed();
-                                });
-                            }
-                                if let Some(d) = w.dimension(OVERWORLD) {
-                                    if let Some(e) = d.extent() {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} tiles · {}×{} blocks · seed {}",
-                                                d.tile_count(),
-                                                e.width(),
-                                                e.height(),
-                                                w.seed as i64
-                                            ))
-                                            .small()
-                                            .color(theme::MUTED),
-                                        );
-                                    }
-                                }
-                                if changed {
-                                    doc.dirty = true;
-                                }
-                                ui.horizontal(|ui| {
-                                    import_heights = ui.button("⛰ Import height map…").clicked();
-                                    export_heights = ui.button("Export…").on_hover_text("Save heights as a 16-bit PNG").clicked();
-                                });
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("Erosion").small().color(theme::MUTED));
-                                ui.horizontal(|ui| {
-                                    ui.add_sized([60.0, 20.0], egui::Label::new("Rain"));
-                                    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(60.0);
-                                    ui.add(
-                                        egui::Slider::new(&mut erode_amount, 0.25..=4.0)
-                                            .logarithmic(true)
-                                            .custom_formatter(|v, _| format!("{v:.2}×")),
-                                    )
-                                    .on_hover_text("Raindrops per column: 1× weathers the land clearly, 4× is heavy");
-                                });
-                                erode_all = ui
-                                    .add_enabled(!eroding, egui::Button::new("🌊 Erode whole map"))
-                                    .on_hover_text("Rain on the whole map: cuts valleys into slopes and builds fans and deltas. Runs in the background; Ctrl+Z undoes it.")
-                                    .clicked();
-                            });
-                        }
-                        self.erode_amount = erode_amount;
-                        if erode_all {
-                            self.start_erosion();
-                        }
-                        if import_heights {
-                            self.dialog = Some(Dialog::ImportHeightMap(dialogs::HeightMapForm::new(true)));
-                        }
-                        if export_heights {
-                            self.export_height_map();
-                        }
                     });
             });
+    }
+
+    /// Floating modal dialog for world-level settings, height map I/O, and
+    /// whole-map erosion, opened from the top bar's `World` button.
+    fn show_world_dialog(&mut self, ctx: &egui::Context) {
+        if self.doc.is_none() {
+            self.dialog = None;
+            return;
+        }
+        let mut open = true;
+        let mut close_clicked = false;
+        let (mut import_heights, mut export_heights) = (false, false);
+        let mut erode_all = false;
+        let mut erode_amount = self.erode_amount;
+        let eroding = self.erode_job.is_some();
+
+        dialogs::modal_closable(ctx, "World", 440.0, &mut open, |ui| {
+            let Some(doc) = self.doc.as_mut() else {
+                return;
+            };
+            let w = &mut doc.world;
+            let mut changed = false;
+
+            egui::Grid::new("world_grid")
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Name");
+                    changed |= ui
+                        .add(egui::TextEdit::singleline(&mut w.name).desired_width(f32::INFINITY))
+                        .changed();
+                    ui.end_row();
+                    ui.label("Mode");
+                    egui::ComboBox::from_id_salt("game_mode")
+                        .selected_text(format!("{:?}", w.game_mode))
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for mode in [
+                                GameMode::Survival,
+                                GameMode::Creative,
+                                GameMode::Adventure,
+                                GameMode::Spectator,
+                                GameMode::Hardcore,
+                            ] {
+                                changed |= ui
+                                    .selectable_value(&mut w.game_mode, mode, format!("{mode:?}"))
+                                    .changed();
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Spawn");
+                    ui.label(format!("{}, {}", w.spawn.0, w.spawn.1));
+                    ui.end_row();
+                });
+
+            ui.add_space(4.0);
+            changed |= ui.checkbox(&mut w.allow_cheats, "Allow cheats").changed();
+            changed |= ui
+                .checkbox(&mut w.map_features, "Structures outside the map")
+                .changed();
+
+            if let Some(d) = w.dimension_mut(OVERWORLD) {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("EVERYWHERE UNDERGROUND")
+                        .small()
+                        .strong()
+                        .color(theme::MUTED),
+                );
+                ui.horizontal(|ui| {
+                    ui.add_sized([72.0, 20.0], egui::Label::new("Ores"));
+                    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(80.0);
+                    changed |= ui
+                        .add(egui::Slider::new(&mut d.resources_level, 0..=15))
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([72.0, 20.0], egui::Label::new("Caverns"));
+                    ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(80.0);
+                    changed |= ui
+                        .add(egui::Slider::new(&mut d.caverns_level, 0..=15))
+                        .changed();
+                });
+            }
+
+            if let Some(d) = w.dimension(OVERWORLD) {
+                if let Some(e) = d.extent() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} tiles · {}×{} blocks · seed {}",
+                            d.tile_count(),
+                            e.width(),
+                            e.height(),
+                            w.seed as i64
+                        ))
+                        .small()
+                        .color(theme::MUTED),
+                    );
+                }
+            }
+
+            if changed {
+                doc.dirty = true;
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("HEIGHT MAP")
+                    .small()
+                    .strong()
+                    .color(theme::MUTED),
+            );
+            ui.horizontal(|ui| {
+                import_heights =
+                    icons::icon_button(ui, Icon::HeightMap, "Import height map…", false).clicked();
+                export_heights = ui
+                    .button("Export…")
+                    .on_hover_text("Save heights as a 16-bit PNG")
+                    .clicked();
+            });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("EROSION")
+                    .small()
+                    .strong()
+                    .color(theme::MUTED),
+            );
+            ui.horizontal(|ui| {
+                ui.add_sized([72.0, 20.0], egui::Label::new("Rain"));
+                ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(80.0);
+                ui.add(
+                    egui::Slider::new(&mut erode_amount, 0.25..=4.0)
+                        .logarithmic(true)
+                        .custom_formatter(|v, _| format!("{v:.2}×")),
+                )
+                .on_hover_text("Raindrops per column: 1× weathers the land clearly, 4× is heavy");
+            });
+            let erode_label = if eroding {
+                "Eroding…"
+            } else {
+                "Erode whole map"
+            };
+            erode_all = ui
+                .add_enabled_ui(!eroding, |ui| {
+                    icons::icon_button(ui, Icon::Erode, erode_label, false)
+                })
+                .inner
+                .on_hover_text(format!(
+                    "Rain on the whole map: cuts valleys into slopes and builds fans and deltas. Runs in the background; {}+Z undoes it.",
+                    theme::CMD_KEY
+                ))
+                .clicked();
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    close_clicked = true;
+                }
+            });
+        });
+
+        self.erode_amount = erode_amount;
+        if close_clicked
+            || (!ctx.memory(|m| m.any_popup_open()) && ctx.input(|i| i.key_pressed(Key::Escape)))
+        {
+            open = false;
+        }
+        if !open {
+            self.dialog = None;
+        }
+        if erode_all {
+            self.start_erosion();
+            self.dialog = None;
+        }
+        if import_heights {
+            self.dialog = Some(Dialog::ImportHeightMap(dialogs::HeightMapForm::new(true)));
+        }
+        if export_heights {
+            self.export_height_map();
+        }
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
@@ -953,6 +1119,11 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let muted = |s: String| RichText::new(s).small().color(theme::MUTED);
+                    let stat = |ui: &mut egui::Ui, icon: Icon, text: String| {
+                        icons::draw_inline(ui, icon, 12.0, theme::MUTED);
+                        ui.label(muted(text));
+                        ui.add_space(6.0);
+                    };
                     let dim = self.doc.as_ref().and_then(|d| d.world.dimension(OVERWORLD));
                     match (self.hover, dim) {
                         (Some((x, y)), Some(dim)) if dim.contains(x, y) => {
@@ -960,29 +1131,31 @@ impl App {
                             let water = dim.water_level_at(x, y).unwrap();
                             let terrain = dim.terrain_at(x, y).unwrap();
                             let biome = dim.layer_value_at(layers::BIOME, x, y).unwrap();
-                            ui.label(muted(format!("📍 {x}, {y}")));
-                            ui.label(muted(format!("⛰ height {:.0}", h)));
+                            stat(ui, Icon::Pin, format!("{x}, {y}"));
+                            stat(ui, Icon::Height, format!("height {:.0}", h));
                             if water > h.round() as i32 {
-                                ui.label(muted(format!(
-                                    "💧 water {water} (depth {})",
-                                    water - h.round() as i32
-                                )));
+                                stat(
+                                    ui,
+                                    Icon::Water,
+                                    format!("water {water} (depth {})", water - h.round() as i32),
+                                );
                             }
-                            ui.label(muted(format!("🖌 {terrain}")));
+                            stat(ui, Icon::Terrain, format!("{terrain}"));
                             if let Some(id) = groundwork_core::render::column_biome(dim, x, y) {
                                 let auto = if biome == biomes::BIOME_AUTO {
                                     " (auto)"
                                 } else {
                                     ""
                                 };
-                                ui.label(muted(format!(
-                                    "🌿 {}{auto}",
-                                    biomes::display_name(id).unwrap_or("?")
-                                )));
+                                stat(
+                                    ui,
+                                    Icon::Biome,
+                                    format!("{}{auto}", biomes::display_name(id).unwrap_or("?")),
+                                );
                             }
                         }
                         (Some((x, y)), _) => {
-                            ui.label(muted(format!("📍 {x}, {y} · outside the map")));
+                            stat(ui, Icon::Pin, format!("{x}, {y} · outside the map"));
                         }
                         _ => {}
                     }
@@ -1198,22 +1371,72 @@ impl App {
                     .inner_margin(egui::Margin::same(4.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            if ui.button("−").on_hover_text("Zoom out").clicked() {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if icons::square_icon_button(
+                                ui,
+                                Icon::ZoomOut,
+                                13.0,
+                                vec2(28.0, 26.0),
+                                6.0,
+                                false,
+                            )
+                            .on_hover_text("Zoom out")
+                            .clicked()
+                            {
                                 self.view.zoom_at(rect, rect.center(), 1.0 / 1.5);
                             }
-                            if ui.button("+").on_hover_text("Zoom in").clicked() {
+                            if icons::square_icon_button(
+                                ui,
+                                Icon::ZoomIn,
+                                13.0,
+                                vec2(28.0, 26.0),
+                                6.0,
+                                false,
+                            )
+                            .on_hover_text("Zoom in")
+                            .clicked()
+                            {
                                 self.view.zoom_at(rect, rect.center(), 1.5);
                             }
-                            if ui.button("⛶").on_hover_text("Fit world (F)").clicked() {
+                            if icons::square_icon_button(
+                                ui,
+                                Icon::FitView,
+                                14.0,
+                                vec2(28.0, 26.0),
+                                6.0,
+                                false,
+                            )
+                            .on_hover_text("Fit world (F)")
+                            .clicked()
+                            {
                                 self.view.fit_pending = true;
                             }
                             ui.separator();
                             use groundwork_core::render::View;
-                            ui.selectable_value(&mut self.view.view, View::Terrain, "🗺 Terrain")
-                                .on_hover_text("Terrain colours (B toggles)");
-                            ui.selectable_value(&mut self.view.view, View::Biomes, "🌿 Biomes")
-                                .on_hover_text("Biome colours: painted and automatic (B toggles)");
+                            if icons::icon_selectable(
+                                ui,
+                                self.view.view == View::Terrain,
+                                Icon::PresetContinent,
+                                None,
+                                "Terrain",
+                            )
+                            .on_hover_text("Terrain colours (B toggles)")
+                            .clicked()
+                            {
+                                self.view.view = View::Terrain;
+                            }
+                            if icons::icon_selectable(
+                                ui,
+                                self.view.view == View::Biomes,
+                                Icon::Biome,
+                                None,
+                                "Biomes",
+                            )
+                            .on_hover_text("Biome colours: painted and automatic (B toggles)")
+                            .clicked()
+                            {
+                                self.view.view = View::Biomes;
+                            }
                         });
                     });
             });
@@ -1229,18 +1452,22 @@ impl App {
                 .inner_margin(egui::Margin::same(28.0))
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("◆").size(40.0).color(theme::ACCENT));
+                        icons::draw_inline(ui, Icon::Brand, 42.0, theme::ACCENT);
+                        ui.add_space(4.0);
                         ui.label(RichText::new("Groundwork").size(28.0).strong());
                         ui.label(RichText::new("Paint Minecraft worlds.").color(theme::MUTED));
                         ui.add_space(18.0);
-                        if theme::primary_button(ui, "  +  New world  ").clicked() {
+                        if icons::primary_icon_button(ui, Icon::New, "New world").clicked() {
                             self.dialog = Some(Dialog::NewWorld(NewWorldForm::default()));
                         }
                         ui.add_space(4.0);
-                        if ui.button("📂  Open a .gwork file").clicked() {
+                        if icons::icon_button(ui, Icon::Open, "Open a .gwork file", false).clicked()
+                        {
                             self.open();
                         }
-                        if ui.button("⛰  Start from a height map").clicked() {
+                        if icons::icon_button(ui, Icon::HeightMap, "Start from a height map", false)
+                            .clicked()
+                        {
                             self.dialog =
                                 Some(Dialog::ImportHeightMap(dialogs::HeightMapForm::new(false)));
                         }
@@ -1258,10 +1485,15 @@ impl App {
     // ---------------------------------------------------- dialogs/toasts --
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if matches!(self.dialog, Some(Dialog::World)) {
+            self.show_world_dialog(ctx);
+            return;
+        }
         let Some(dialog) = self.dialog.as_mut() else {
             return;
         };
         match dialog {
+            Dialog::World => unreachable!(),
             Dialog::NewWorld(form) => match form.show(ctx) {
                 Outcome::Open => {}
                 Outcome::Cancel => self.dialog = None,
@@ -1276,10 +1508,11 @@ impl App {
                 Outcome::Accept(()) => {
                     let form = form.clone();
                     if form.new_world && self.dirty() {
-                        self.toast(
-                            ToastKind::Error,
-                            "Save or close the open world before starting a new one",
-                        );
+                        // Reuse the standard Save / Don't save / Cancel confirmation
+                        // instead of blocking on a nonexistent "close" action.
+                        self.dialog = Some(Dialog::Confirm(PendingAction::ImportHeightMap(
+                            Box::new(form),
+                        )));
                     } else {
                         self.import_height_map(&form);
                     }
@@ -1294,8 +1527,8 @@ impl App {
                 }
             },
             Dialog::Confirm(action) => {
-                let action = *action;
-                match dialogs::confirm_discard(ctx, action) {
+                let action = action.clone();
+                match dialogs::confirm_discard(ctx, &action) {
                     Outcome::Open => {}
                     Outcome::Cancel => self.dialog = None,
                     Outcome::Accept(save_first) => {
@@ -1304,8 +1537,9 @@ impl App {
                             if let Some(doc) = self.doc.as_mut() {
                                 doc.dirty = false;
                             }
+                            let is_quit = matches!(action, PendingAction::Quit);
                             self.perform(action);
-                            if action == PendingAction::Quit {
+                            if is_quit {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         }
@@ -1362,9 +1596,9 @@ impl App {
                 ui.set_max_width(380.0);
                 for toast in &self.toasts {
                     let (icon, colour) = match toast.kind {
-                        ToastKind::Info => ("ℹ", theme::MUTED),
-                        ToastKind::Success => ("✔", theme::ACCENT),
-                        ToastKind::Error => ("⚠", theme::DANGER),
+                        ToastKind::Info => (Icon::Info, theme::MUTED),
+                        ToastKind::Success => (Icon::Success, theme::ACCENT),
+                        ToastKind::Error => (Icon::Warning, theme::DANGER),
                     };
                     egui::Frame::none()
                         .fill(theme::SURFACE)
@@ -1373,9 +1607,9 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                         .shadow(ctx.style().visuals.popup_shadow)
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(icon).color(colour));
-                                ui.label(&toast.text);
+                            ui.horizontal(|ui| {
+                                icons::draw_inline(ui, icon, 15.0, colour);
+                                ui.add(egui::Label::new(&toast.text).wrap());
                             });
                         });
                     ui.add_space(6.0);

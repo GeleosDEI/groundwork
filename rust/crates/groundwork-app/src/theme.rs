@@ -1,6 +1,14 @@
 //! Visual style: a dark, rounded theme with an emerald accent.
 
 use eframe::egui::{self, vec2, Color32, FontFamily, FontId, Margin, Rounding, Stroke, TextStyle};
+use std::path::{Path, PathBuf};
+
+/// Platform-appropriate primary modifier label for shortcut hints.
+pub const CMD_KEY: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
 
 pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x11);
 pub const PANEL: Color32 = Color32::from_rgb(0x13, 0x16, 0x1c);
@@ -17,40 +25,166 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x34, 0xd3, 0x99);
 pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x12, 0x3d, 0x30);
 pub const DANGER: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
 
-/// Uses Segoe UI for text, with Segoe UI Symbol and Emoji as fallbacks for
-/// the icons, when running on Windows. egui's bundled fonts lack many of the
-/// symbols the UI uses. Elsewhere the bundled fonts are kept.
+/// Searches `dir` (and up to `max_depth` nested directories) for a file whose
+/// name matches `filename` case-insensitively.
+fn find_font_in_dir(dir: &Path, filename: &str, max_depth: usize) -> Option<PathBuf> {
+    let direct = dir.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if max_depth == 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+            {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            if let Some(found) = find_font_in_dir(&path, filename, max_depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Finds the first matching font file across `dirs` in priority order of
+/// `candidates`.
+fn find_first_font(dirs: &[PathBuf], candidates: &[&str], max_depth: usize) -> Option<PathBuf> {
+    for filename in candidates {
+        for dir in dirs {
+            if let Some(path) = find_font_in_dir(dir, filename, max_depth) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Platform-specific system font directories and candidate filenames
+/// `(dirs, text_candidates, symbol_candidates, search_depth)`.
+fn platform_font_spec() -> (
+    Vec<PathBuf>,
+    &'static [&'static str],
+    &'static [&'static str],
+    usize,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut dirs = Vec::new();
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            dirs.push(PathBuf::from(windir).join("Fonts"));
+        } else {
+            dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+        }
+        (dirs, &["segoeui.ttf", "arial.ttf"], &["seguisym.ttf"], 0)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/System/Library/Fonts"),
+            PathBuf::from("/System/Library/Fonts/Supplemental"),
+            PathBuf::from("/Library/Fonts"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library").join("Fonts"));
+        }
+        (
+            dirs,
+            &[
+                "SFNS.ttf",
+                "SFNSText.ttf",
+                "HelveticaNeue.ttc",
+                "Helvetica.ttc",
+                "Arial.ttf",
+            ],
+            &["Apple Symbols.ttf"],
+            0,
+        )
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let mut dirs = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("fonts"),
+            );
+        }
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        (
+            dirs,
+            &[
+                "Inter-Regular.ttf",
+                "Cantarell-Regular.otf",
+                "AdwaitaSans-Regular.ttf",
+                "Ubuntu-R.ttf",
+                "Ubuntu-Regular.ttf",
+                "NotoSans-Regular.ttf",
+                "DejaVuSans.ttf",
+                "LiberationSans-Regular.ttf",
+            ],
+            &[
+                "NotoSansSymbols2-Regular.ttf",
+                "NotoSansSymbols-Regular.ttf",
+            ],
+            3,
+        )
+    }
+}
+
+/// Probes native system fonts on Windows, macOS, and Linux, keeping egui's
+/// bundled fonts as fallbacks so text always renders cleanly.
 fn load_fonts(ctx: &egui::Context) {
-    let Some(windir) = std::env::var_os("WINDIR") else {
+    let (dirs, text_candidates, symbol_candidates, depth) = platform_font_spec();
+    let text_bytes =
+        find_first_font(&dirs, text_candidates, depth).and_then(|p| std::fs::read(p).ok());
+    let symbol_bytes =
+        find_first_font(&dirs, symbol_candidates, depth).and_then(|p| std::fs::read(p).ok());
+
+    if text_bytes.is_none() && symbol_bytes.is_none() {
         return;
-    };
-    let dir = std::path::Path::new(&windir).join("Fonts");
+    }
+
     let mut fonts = egui::FontDefinitions::default();
-    let mut load = |name: &str, file: &str| {
-        let bytes = std::fs::read(dir.join(file)).ok()?;
+    if let Some(bytes) = text_bytes {
         fonts
             .font_data
-            .insert(name.to_owned(), egui::FontData::from_owned(bytes));
-        Some(name.to_owned())
-    };
-    let text = load("segoe-ui", "segoeui.ttf");
-    let symbols: Vec<String> = [
-        ("segoe-symbol", "seguisym.ttf"),
-        ("segoe-emoji", "seguiemj.ttf"),
-    ]
-    .into_iter()
-    .filter_map(|(n, f)| load(n, f))
-    .collect();
-    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
-    if let Some(text) = text {
-        proportional.insert(0, text);
+            .insert("system-ui".to_owned(), egui::FontData::from_owned(bytes));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "system-ui".to_owned());
     }
-    proportional.extend(symbols.iter().cloned());
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .extend(symbols);
+    if let Some(bytes) = symbol_bytes {
+        fonts.font_data.insert(
+            "system-symbols".to_owned(),
+            egui::FontData::from_owned(bytes),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push("system-symbols".to_owned());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("system-symbols".to_owned());
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -173,4 +307,33 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
             .stroke(Stroke::NONE)
             .rounding(Rounding::same(8.0)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_font_spec_has_dirs_and_candidates() {
+        let (dirs, text, _symbols, _depth) = platform_font_spec();
+        assert!(!dirs.is_empty());
+        assert!(!text.is_empty());
+    }
+
+    #[test]
+    fn find_font_in_dir_searches_nested_directories() {
+        let root =
+            std::env::temp_dir().join(format!("groundwork_font_probe_{}", std::process::id()));
+        let nested = root.join("truetype").join("dejavu");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("DejaVuSans.ttf");
+        std::fs::write(&file, b"fake").unwrap();
+
+        assert_eq!(find_font_in_dir(&root, "DejaVuSans.ttf", 0), None);
+        assert_eq!(find_font_in_dir(&root, "DejaVuSans.ttf", 3), Some(file));
+        let ci = find_font_in_dir(&root, "dejavusans.ttf", 3).expect("case-insensitive match");
+        assert_eq!(std::fs::read(ci).unwrap(), b"fake");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -1,5 +1,6 @@
 //! Editing tools and how a brush stroke applies them.
 
+use crate::icons::Icon;
 use groundwork_core::erosion::{self, ErosionOptions};
 use groundwork_core::layers::DataSize;
 use groundwork_core::noise::splitmix64;
@@ -32,17 +33,17 @@ impl Tool {
         Tool::Spawn,
     ];
 
-    pub fn icon(self) -> &'static str {
+    pub fn icon(self) -> Icon {
         match self {
-            Tool::Raise => "⬆",
-            Tool::Lower => "⬇",
-            Tool::Flatten => "⬌",
-            Tool::Smooth => "〰",
-            Tool::Erode => "🌊",
-            Tool::Terrain => "🖌",
-            Tool::Layer => "❄",
-            Tool::Water => "💧",
-            Tool::Spawn => "⚑",
+            Tool::Raise => Icon::Raise,
+            Tool::Lower => Icon::Lower,
+            Tool::Flatten => Icon::Flatten,
+            Tool::Smooth => Icon::Smooth,
+            Tool::Erode => Icon::Erode,
+            Tool::Terrain => Icon::Terrain,
+            Tool::Layer => Icon::Layer,
+            Tool::Water => Icon::Water,
+            Tool::Spawn => Icon::Spawn,
         }
     }
 
@@ -237,9 +238,7 @@ pub fn apply(
                 // Two drops per column per second at full power.
                 droplets: brush.strength * 2.0 * dt,
                 seed: splitmix64(
-                    dim.seed
-                        ^ stroke.erode_frames
-                        ^ ((x as u32 as u64) << 32 | y as u32 as u64),
+                    dim.seed ^ stroke.erode_frames ^ ((x as u32 as u64) << 32 | y as u32 as u64),
                 ),
                 threads: None,
             };

@@ -1,24 +1,27 @@
 //! Modal dialogs: new world, export, and confirming lost changes.
 
+use crate::icons::{self, Icon};
 use crate::theme;
 use crate::widgets::terrain_picker;
 use eframe::egui::{self, RichText};
 use groundwork_core::generate::GenerateOptions;
 use groundwork_core::{DimensionKind, Terrain};
 use groundwork_export::{McVersion, Outside};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub enum Dialog {
     NewWorld(NewWorldForm),
+    World,
     Export(ExportForm),
     ImportHeightMap(HeightMapForm),
     Confirm(PendingAction),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum PendingAction {
     New,
     Open,
+    ImportHeightMap(Box<HeightMapForm>),
     Quit,
 }
 
@@ -35,6 +38,38 @@ pub fn modal<R>(
     width: f32,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
+    draw_backdrop(ctx);
+    egui::Window::new(RichText::new(title).heading().strong())
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .fixed_size([width, 0.0])
+        .show(ctx, add)
+        .and_then(|r| r.inner)
+}
+
+/// Like [`modal`], with a window title-bar close button wired to `open`.
+pub fn modal_closable<R>(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    open: &mut bool,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    draw_backdrop(ctx);
+    egui::Window::new(RichText::new(title).heading().strong())
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .fixed_size([width, 0.0])
+        .show(ctx, add)
+        .and_then(|r| r.inner)
+}
+
+fn draw_backdrop(ctx: &egui::Context) {
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new("modal_backdrop"))
         .fixed_pos(screen.min)
@@ -44,14 +79,27 @@ pub fn modal<R>(
                 .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
             ui.allocate_rect(screen, egui::Sense::click());
         });
-    egui::Window::new(RichText::new(title).heading().strong())
-        .collapsible(false)
-        .resizable(false)
-        .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .fixed_size([width, 0.0])
-        .show(ctx, add)
-        .and_then(|r| r.inner)
+}
+
+/// Replaces characters that are invalid in file or directory names across
+/// Windows, macOS, and Linux, falling back to `"world"` when blank.
+pub fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+        "world".to_owned()
+    } else {
+        cleaned
+    }
 }
 
 // ------------------------------------------------------------- new world --
@@ -94,7 +142,7 @@ impl Default for NewWorldForm {
 #[derive(Clone, Copy)]
 struct Preset {
     name: &'static str,
-    icon: &'static str,
+    icon: Icon,
     base: f32,
     water: i32,
     hills: f32,
@@ -104,7 +152,7 @@ struct Preset {
 const PRESETS: [Preset; 4] = [
     Preset {
         name: "Islands",
-        icon: "🏝",
+        icon: Icon::PresetIslands,
         base: 56.0,
         water: 62,
         hills: 22.0,
@@ -112,7 +160,7 @@ const PRESETS: [Preset; 4] = [
     },
     Preset {
         name: "Continent",
-        icon: "🗺",
+        icon: Icon::PresetContinent,
         base: 74.0,
         water: 62,
         hills: 28.0,
@@ -120,7 +168,7 @@ const PRESETS: [Preset; 4] = [
     },
     Preset {
         name: "Mountains",
-        icon: "⛰",
+        icon: Icon::PresetMountains,
         base: 96.0,
         water: 62,
         hills: 70.0,
@@ -128,7 +176,7 @@ const PRESETS: [Preset; 4] = [
     },
     Preset {
         name: "Flat",
-        icon: "▭",
+        icon: Icon::PresetFlat,
         base: 64.0,
         water: 62,
         hills: 0.0,
@@ -194,12 +242,10 @@ impl NewWorldForm {
             ui.columns(PRESETS.len(), |cols| {
                 for (col, preset) in cols.iter_mut().zip(PRESETS) {
                     let selected = self.matches(&preset);
-                    let text =
-                        RichText::new(format!("{}\n{}", preset.icon, preset.name)).size(13.0);
-                    let button = egui::Button::new(text)
-                        .min_size(egui::vec2(col.available_width(), 58.0))
-                        .selected(selected);
-                    if col.add(button).clicked() {
+                    let size = egui::vec2(col.available_width(), 58.0);
+                    if icons::preset_card_button(col, preset.icon, preset.name, selected, size)
+                        .clicked()
+                    {
                         self.preset(preset);
                     }
                 }
@@ -295,7 +341,7 @@ impl NewWorldForm {
 
 // ------------------------------------------------------------ height map --
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct HeightMapForm {
     pub path: String,
     pub low: f32,
@@ -340,10 +386,11 @@ impl HeightMapForm {
                         .desired_width(ui.available_width() - 90.0),
                 );
                 if ui.button("Browse…").clicked() {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .add_filter("PNG image", &["png"])
-                        .pick_file()
-                    {
+                    let mut picker = rfd::FileDialog::new().add_filter("PNG image", &["png"]);
+                    if let Some(dir) = existing_dir_hint(&self.path) {
+                        picker = picker.set_directory(dir);
+                    }
+                    if let Some(file) = picker.pick_file() {
                         self.path = file.display().to_string();
                     }
                 }
@@ -451,20 +498,96 @@ impl CpuUse {
     }
 }
 
+/// Returns the closest existing directory for a user-supplied path, used to
+/// seed native file pickers with a sensible starting folder.
+fn existing_dir_hint(path: &str) -> Option<PathBuf> {
+    let p = Path::new(path.trim());
+    if p.is_dir() {
+        Some(p.to_path_buf())
+    } else {
+        p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf)
+    }
+}
+
+/// Candidate Minecraft Java Edition `saves` directories for a given target OS.
+fn minecraft_saves_candidates(
+    os: &str,
+    appdata: Option<&Path>,
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    match os {
+        "windows" => {
+            if let Some(a) = appdata {
+                dirs.push(a.join(".minecraft").join("saves"));
+            }
+        }
+        "macos" => {
+            if let Some(h) = home {
+                dirs.push(
+                    h.join("Library")
+                        .join("Application Support")
+                        .join("minecraft")
+                        .join("saves"),
+                );
+            }
+        }
+        _ => {
+            // Standard official Linux launcher location.
+            if let Some(h) = home {
+                dirs.push(h.join(".minecraft").join("saves"));
+            }
+            // XDG-compliant launchers / custom XDG_DATA_HOME setups.
+            if let Some(xdg) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+                dirs.push(xdg.join(".minecraft").join("saves"));
+                dirs.push(xdg.join("minecraft").join("saves"));
+            } else if let Some(h) = home {
+                dirs.push(
+                    h.join(".local")
+                        .join("share")
+                        .join("minecraft")
+                        .join("saves"),
+                );
+            }
+        }
+    }
+    dirs
+}
+
+/// Picks the default parent folder for Minecraft exports: the first existing
+/// platform Minecraft `saves` folder, or the user's Documents/home directory.
+fn default_export_base_dir() -> PathBuf {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+
+    let candidates = minecraft_saves_candidates(
+        std::env::consts::OS,
+        appdata.as_deref(),
+        home.as_deref(),
+        xdg_data_home.as_deref(),
+    );
+    if let Some(existing) = candidates.into_iter().find(|d| d.is_dir()) {
+        return existing;
+    }
+
+    if let Some(home) = home {
+        let docs = home.join("Documents");
+        if docs.is_dir() {
+            return docs;
+        }
+        return home;
+    }
+    PathBuf::new()
+}
+
 impl ExportForm {
     pub fn new(world_name: &str) -> Self {
-        let safe: String = world_name
-            .chars()
-            .map(|c| if r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
-            .collect();
-        let saves =
-            std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(".minecraft").join("saves"));
-        let base = match saves {
-            Some(s) if s.is_dir() => s,
-            _ => std::env::var_os("USERPROFILE")
-                .map(|u| PathBuf::from(u).join("Documents"))
-                .unwrap_or_default(),
-        };
+        let safe = sanitize_filename(world_name);
+        let base = default_export_base_dir();
         ExportForm {
             path: base.join(safe).display().to_string(),
             outside: Outside::Vanilla,
@@ -488,10 +611,12 @@ impl ExportForm {
                         .desired_width(ui.available_width() - 90.0),
                 );
                 if ui.button("Browse…").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new()
-                        .set_title("Choose an empty folder for the world")
-                        .pick_folder()
-                    {
+                    let mut picker =
+                        rfd::FileDialog::new().set_title("Choose an empty folder for the world");
+                    if let Some(dir) = existing_dir_hint(&self.path) {
+                        picker = picker.set_directory(dir);
+                    }
+                    if let Some(dir) = picker.pick_folder() {
                         self.path = dir.display().to_string();
                     }
                 }
@@ -504,9 +629,17 @@ impl ExportForm {
             });
             ui.label("Beyond the painted area");
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.outside, Outside::Vanilla, "🌍 Minecraft terrain");
-                ui.selectable_value(&mut self.outside, Outside::Ocean, "🌊 Endless ocean");
-                ui.selectable_value(&mut self.outside, Outside::Void, "⬛ Void");
+                for (outside, icon, label) in [
+                    (Outside::Vanilla, Icon::OutsideVanilla, "Minecraft terrain"),
+                    (Outside::Ocean, Icon::OutsideOcean, "Endless ocean"),
+                    (Outside::Void, Icon::Void, "Void"),
+                ] {
+                    if icons::icon_selectable(ui, self.outside == outside, icon, None, label)
+                        .clicked()
+                    {
+                        self.outside = outside;
+                    }
+                }
             });
             ui.label("Processor use");
             ui.horizontal(|ui| {
@@ -557,11 +690,12 @@ impl ExportForm {
 
 // -------------------------------------------------------------- confirm --
 
-pub fn confirm_discard(ctx: &egui::Context, action: PendingAction) -> Outcome<bool> {
+pub fn confirm_discard(ctx: &egui::Context, action: &PendingAction) -> Outcome<bool> {
     let mut outcome = Outcome::Open;
     let verb = match action {
         PendingAction::New => "start a new world",
         PendingAction::Open => "open another world",
+        PendingAction::ImportHeightMap(_) => "import a height map as a new world",
         PendingAction::Quit => "quit",
     };
     modal(ctx, "Unsaved changes", 380.0, |ui| {
@@ -590,4 +724,59 @@ pub fn confirm_discard(ctx: &egui::Context, action: PendingAction) -> Outcome<bo
         outcome = Outcome::Cancel;
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_filename_handles_invalid_and_blank_names() {
+        assert_eq!(sanitize_filename("My World"), "My World");
+        assert_eq!(sanitize_filename("a/b:c*d?"), "a_b_c_d_");
+        assert_eq!(sanitize_filename("   "), "world");
+        assert_eq!(sanitize_filename(".."), "world");
+    }
+
+    #[test]
+    fn saves_candidates_cover_windows_macos_and_linux() {
+        let appdata = Path::new("/appdata");
+        let home = Path::new("/home/user");
+        let xdg = Path::new("/xdg/data");
+
+        let win = minecraft_saves_candidates("windows", Some(appdata), Some(home), None);
+        assert_eq!(win, vec![appdata.join(".minecraft").join("saves")]);
+
+        let mac = minecraft_saves_candidates("macos", None, Some(home), None);
+        assert_eq!(
+            mac,
+            vec![home
+                .join("Library")
+                .join("Application Support")
+                .join("minecraft")
+                .join("saves")]
+        );
+
+        let linux_default = minecraft_saves_candidates("linux", None, Some(home), None);
+        assert_eq!(
+            linux_default,
+            vec![
+                home.join(".minecraft").join("saves"),
+                home.join(".local")
+                    .join("share")
+                    .join("minecraft")
+                    .join("saves"),
+            ]
+        );
+
+        let linux_xdg = minecraft_saves_candidates("linux", None, Some(home), Some(xdg));
+        assert_eq!(
+            linux_xdg,
+            vec![
+                home.join(".minecraft").join("saves"),
+                xdg.join(".minecraft").join("saves"),
+                xdg.join("minecraft").join("saves"),
+            ]
+        );
+    }
 }
