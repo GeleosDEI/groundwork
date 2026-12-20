@@ -14,15 +14,23 @@ const RENDER_BUDGET: usize = 48;
 /// Textures not drawn for this many frames are freed.
 const EVICT_AFTER_FRAMES: u64 = 300;
 
-/// A tile's texture and what it was rendered from.
-struct TileTexture {
-    handle: TextureHandle,
+/// Render inputs stamped onto a cached tile texture so stale tiles are detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TileStamp {
     /// Blocks per texel: 1 at full detail, up to 16 when zoomed far out.
     step: i32,
     view: render::View,
     /// Address of the tile data it shows. Tiles are copy-on-write, so a
     /// different address means the tile changed (undo, redo, flood, …).
     source: usize,
+    /// Custom terrain / custom layer revision at render time.
+    custom_rev: u64,
+}
+
+/// A tile's texture and what it was rendered from.
+struct TileTexture {
+    handle: TextureHandle,
+    stamp: TileStamp,
     last_drawn: u64,
 }
 pub const MIN_ZOOM: f32 = 0.05;
@@ -36,6 +44,8 @@ pub struct MapView {
     pub fit_pending: bool,
     /// Terrain or biome colours.
     pub view: render::View,
+    /// Monotonic revision bumped whenever custom terrains or custom layers change.
+    custom_rev: u64,
     textures: HashMap<(i32, i32), TileTexture>,
     stale: HashSet<(i32, i32)>,
     buf: Vec<u8>,
@@ -49,6 +59,7 @@ impl Default for MapView {
             zoom: 1.0,
             fit_pending: true,
             view: render::View::Terrain,
+            custom_rev: 0,
             textures: HashMap::new(),
             stale: HashSet::new(),
             buf: Vec::new(),
@@ -89,7 +100,27 @@ impl MapView {
     pub fn reset(&mut self) {
         self.textures.clear();
         self.stale.clear();
+        self.bump_custom_rev();
         self.fit_pending = true;
+    }
+
+    /// Marks all cached tiles as needing re-render after custom terrain colours
+    /// or custom layer definitions change.
+    pub fn bump_custom_rev(&mut self) {
+        self.custom_rev = self.custom_rev.wrapping_add(1);
+    }
+
+    /// Current custom terrain / layer revision.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn custom_rev(&self) -> u64 {
+        self.custom_rev
+    }
+
+    fn tile_needs_render(&self, key: (i32, i32), stamp: TileStamp) -> bool {
+        match self.textures.get(&key) {
+            None => true,
+            Some(texture) => texture.stamp != stamp || self.stale.contains(&key),
+        }
     }
 
     /// Blocks per texel for the current zoom: the coarsest power of two that
@@ -140,6 +171,7 @@ impl MapView {
         painter: &Painter,
         rect: Rect,
         dim: &Dimension,
+        custom: render::RenderCustom<'_>,
         overlay: &Overlay,
     ) {
         painter.rect_filled(rect, 0.0, theme::BG);
@@ -157,6 +189,7 @@ impl MapView {
         };
         self.frame += 1;
         let step = self.lod_step();
+        let layer_overlay = render::LayerOverlay::default_for_view(self.view);
         let mut budget = RENDER_BUDGET;
         let mut pending = false;
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -167,21 +200,20 @@ impl MapView {
                 };
                 let key = (tx, ty);
                 let source = Arc::as_ptr(tile) as usize;
+                let stamp = TileStamp {
+                    step,
+                    view: self.view,
+                    source,
+                    custom_rev: self.custom_rev,
+                };
                 if let Some(texture) = self.textures.get(&key) {
-                    if texture.source != source {
+                    if texture.stamp.source != source {
                         // The tile was replaced; its east and south
                         // neighbours shade their edges from it too.
                         self.stale.extend([key, (tx + 1, ty), (tx, ty + 1)]);
                     }
                 }
-                let needs_render = match self.textures.get(&key) {
-                    None => true,
-                    Some(texture) => {
-                        texture.step != step
-                            || texture.view != self.view
-                            || self.stale.contains(&key)
-                    }
-                };
+                let needs_render = self.tile_needs_render(key, stamp);
                 if needs_render {
                     if budget == 0 {
                         pending = true;
@@ -189,14 +221,21 @@ impl MapView {
                         budget -= 1;
                         let side = (TILE_SIZE / step) as usize;
                         self.buf.resize(side * side * 4, 0);
-                        render::render_tile_view(dim, tx, ty, step, self.view, &mut self.buf);
+                        render::render_tile_view_custom(
+                            dim,
+                            tx,
+                            ty,
+                            step,
+                            self.view,
+                            layer_overlay,
+                            custom,
+                            &mut self.buf,
+                        );
                         let image = egui::ColorImage::from_rgba_unmultiplied([side; 2], &self.buf);
                         match self.textures.get_mut(&key) {
                             Some(texture) => {
                                 texture.handle.set(image, options);
-                                texture.step = step;
-                                texture.view = self.view;
-                                texture.source = source;
+                                texture.stamp = stamp;
                             }
                             None => {
                                 let handle =
@@ -205,9 +244,7 @@ impl MapView {
                                     key,
                                     TileTexture {
                                         handle,
-                                        step,
-                                        view: self.view,
-                                        source,
+                                        stamp,
                                         last_drawn: 0,
                                     },
                                 );
@@ -335,5 +372,96 @@ impl MapView {
             }
         }
         painter.circle_filled(centre, 1.5, Color32::WHITE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use groundwork_core::{CustomTerrain, DimensionKind, MixedMaterial, Terrain};
+
+    #[test]
+    fn custom_rev_bump_invalidates_cached_tiles_and_rerenders_custom_colour() {
+        let ctx = egui::Context::default();
+        let mut dim = Dimension::new(DimensionKind::Overworld, -64, 320, 1);
+        let tile = dim.ensure_tile(0, 0);
+        let custom_t = Terrain::from_custom_slot(1).unwrap();
+        for y in 0..TILE_SIZE {
+            for x in 0..TILE_SIZE {
+                tile.set_height(x, y, 64.0);
+                tile.set_water_level(x, y, 62);
+                tile.set_terrain(x, y, custom_t);
+            }
+        }
+
+        let mut view = MapView {
+            cam: vec2(64.0, 64.0),
+            zoom: 1.0,
+            ..Default::default()
+        };
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(256.0, 256.0));
+        let overlay = Overlay {
+            spawn: (0, 0),
+            brush: None,
+        };
+
+        let mut terrains = vec![CustomTerrain {
+            slot: 1,
+            name: "Crimson Rock".into(),
+            colour: [200, 30, 30],
+            material: MixedMaterial::simple("minecraft:netherrack"),
+            default_biome: 1,
+        }];
+
+        // Initial draw populates tile (0, 0) with custom_rev = 0.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let custom = render::RenderCustom {
+                    terrains: &terrains,
+                    layers: &[],
+                };
+                view.draw(ctx, ui.painter(), rect, &dim, custom, &overlay);
+            });
+        });
+
+        let source = Arc::as_ptr(dim.tile_handle(0, 0).unwrap()) as usize;
+        let stamp0 = TileStamp {
+            step: 1,
+            view: render::View::Terrain,
+            source,
+            custom_rev: view.custom_rev(),
+        };
+        assert!(!view.tile_needs_render((0, 0), stamp0));
+        let first_pixel = [view.buf[0], view.buf[1], view.buf[2]];
+        assert!(
+            first_pixel[0] > first_pixel[2] + 60,
+            "expected reddish tile: {first_pixel:?}"
+        );
+
+        // Change custom terrain colour and bump custom_rev; tile must now need re-render.
+        terrains[0].colour = [30, 60, 210];
+        view.bump_custom_rev();
+        let stamp1 = TileStamp {
+            custom_rev: view.custom_rev(),
+            ..stamp0
+        };
+        assert!(view.tile_needs_render((0, 0), stamp1));
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let custom = render::RenderCustom {
+                    terrains: &terrains,
+                    layers: &[],
+                };
+                view.draw(ctx, ui.painter(), rect, &dim, custom, &overlay);
+            });
+        });
+
+        assert!(!view.tile_needs_render((0, 0), stamp1));
+        let second_pixel = [view.buf[0], view.buf[1], view.buf[2]];
+        assert!(
+            second_pixel[2] > second_pixel[0] + 60,
+            "expected blueish tile: {second_pixel:?}"
+        );
     }
 }

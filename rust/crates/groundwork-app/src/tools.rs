@@ -6,7 +6,7 @@ use groundwork_core::layers::DataSize;
 use groundwork_core::noise::splitmix64;
 use groundwork_core::ops::{self, Falloff, Shape};
 use groundwork_core::{
-    biomes, layers, BrushFilter, CustomBrush, Dimension, MaterialTarget, Terrain,
+    biomes, layers, BrushFilter, CustomBrush, CustomLayer, Dimension, MaterialTarget, Terrain,
 };
 use std::sync::Arc;
 
@@ -275,17 +275,42 @@ impl Brush {
     }
 }
 
+/// Which paintable layer is active for [`Tool::Layer`]: a built-in layer
+/// from `layers::ALL` or a world-defined [`CustomLayer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerTarget {
+    BuiltIn(usize),
+    Custom(String),
+}
+
+/// Lightweight custom-layer descriptor needed during brush strokes without
+/// borrowing `World`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomLayerPaint {
+    pub key: String,
+    pub data_size: DataSize,
+}
+
+impl CustomLayerPaint {
+    pub fn from_layer(layer: &CustomLayer) -> Self {
+        CustomLayerPaint {
+            key: layer.layer_key(),
+            data_size: layer.data_size(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PaintSettings {
     pub terrain: Terrain,
     pub terrain_filter: String,
-    /// Index into `layers::ALL`.
-    pub layer: usize,
+    /// Active built-in or custom layer target.
+    pub layer_target: LayerTarget,
     pub biome: u8,
     pub biome_filter: String,
     pub water_level: i32,
     pub lava: bool,
-    /// Strength for 0–15 layers (forests, ores, caverns).
+    /// Strength for 0–15 layers (forests, ores, caverns, custom objects/plants).
     pub layer_strength: u8,
 }
 
@@ -294,7 +319,7 @@ impl Default for PaintSettings {
         PaintSettings {
             terrain: Terrain::Sand,
             terrain_filter: String::new(),
-            layer: 0,
+            layer_target: LayerTarget::BuiltIn(0),
             biome: 1,
             biome_filter: String::new(),
             water_level: 62,
@@ -305,8 +330,18 @@ impl Default for PaintSettings {
 }
 
 impl PaintSettings {
-    pub fn layer_def(&self) -> &'static layers::LayerDef {
-        layers::ALL[self.layer]
+    pub fn built_in_layer_def(&self) -> Option<&'static layers::LayerDef> {
+        match self.layer_target {
+            LayerTarget::BuiltIn(idx) => layers::ALL.get(idx).copied(),
+            LayerTarget::Custom(_) => None,
+        }
+    }
+
+    pub fn custom_layer_id(&self) -> Option<&str> {
+        match &self.layer_target {
+            LayerTarget::Custom(id) => Some(id.as_str()),
+            LayerTarget::BuiltIn(_) => None,
+        }
     }
 }
 
@@ -331,6 +366,7 @@ pub fn apply(
     inverse: bool,
     brush: &Brush,
     paint: &PaintSettings,
+    active_custom_layer: Option<&CustomLayerPaint>,
     stroke: &mut StrokeState,
 ) -> Option<(i32, i32, i32, i32)> {
     let shape = brush.shape(x, y)?;
@@ -394,26 +430,52 @@ pub fn apply(
                 .then_some(())?;
             area
         }
-        Tool::Layer => {
-            let layer = paint.layer_def();
-            let value = match (inverse, layer.id == layers::BIOME.id) {
-                (true, true) => biomes::BIOME_AUTO,
-                (true, false) => 0,
-                (false, true) => paint.biome,
-                (false, false) if layer.size == DataSize::Nibble => paint.layer_strength,
-                (false, false) => layer.size.max_value(),
-            };
-            // Biomes paint as solid areas: dithered edges would scatter odd
-            // biome cells along every border.
-            let falloff = if layer.id == layers::BIOME.id {
-                ops::Falloff::Constant
-            } else {
-                brush.falloff
-            };
-            (ops::paint_layer_filtered(dim, &shape, falloff, layer, value, &filter) > 0)
-                .then_some(())?;
-            area
-        }
+        Tool::Layer => match &paint.layer_target {
+            LayerTarget::BuiltIn(_) => {
+                let layer = paint.built_in_layer_def()?;
+                let value = match (inverse, layer.id == layers::BIOME.id) {
+                    (true, true) => biomes::BIOME_AUTO,
+                    (true, false) => 0,
+                    (false, true) => paint.biome,
+                    (false, false) if layer.size == DataSize::Nibble => paint.layer_strength,
+                    (false, false) => layer.size.max_value(),
+                };
+                // Biomes paint as solid areas: dithered edges would scatter odd
+                // biome cells along every border.
+                let falloff = if layer.id == layers::BIOME.id {
+                    ops::Falloff::Constant
+                } else {
+                    brush.falloff
+                };
+                (ops::paint_layer_filtered(dim, &shape, falloff, layer, value, &filter) > 0)
+                    .then_some(())?;
+                area
+            }
+            LayerTarget::Custom(_) => {
+                let custom = active_custom_layer?;
+                let value = if inverse {
+                    0
+                } else {
+                    match custom.data_size {
+                        DataSize::Bit => 1,
+                        DataSize::Nibble => paint.layer_strength.clamp(1, 15),
+                        DataSize::Byte => paint.layer_strength,
+                    }
+                };
+                (ops::paint_custom_layer_filtered(
+                    dim,
+                    &shape,
+                    brush.falloff,
+                    &custom.key,
+                    custom.data_size,
+                    0,
+                    value,
+                    &filter,
+                ) > 0)
+                    .then_some(())?;
+                area
+            }
+        },
         Tool::Water | Tool::Spawn => None,
     }
 }
@@ -434,10 +496,12 @@ mod tests {
         .unwrap();
         let cherry = biomes::find("cherry_grove").unwrap();
         let paint = PaintSettings {
-            layer: layers::ALL
-                .iter()
-                .position(|l| l.id == layers::BIOME.id)
-                .unwrap(),
+            layer_target: LayerTarget::BuiltIn(
+                layers::ALL
+                    .iter()
+                    .position(|l| l.id == layers::BIOME.id)
+                    .unwrap(),
+            ),
             biome: cherry,
             ..PaintSettings::default()
         };
@@ -452,6 +516,7 @@ mod tests {
             false,
             &brush,
             &paint,
+            None,
             &mut stroke,
         );
         assert!(area.is_some(), "the stroke reported no change");
@@ -579,6 +644,7 @@ mod tests {
             false,
             &brush,
             &paint,
+            None,
             &mut stroke,
         );
         assert!(area.is_some());
@@ -606,8 +672,137 @@ mod tests {
             false,
             &brush,
             &paint,
+            None,
             &mut stroke,
         )
         .is_none());
+    }
+
+    #[test]
+    fn painting_and_erasing_custom_layers_via_tools_apply() {
+        use groundwork_core::layers::OverlayPattern;
+        use groundwork_core::{CustomObjectLayer, EdgeShape, GroundCoverLayer, MixedMaterial};
+
+        let mut dim = Dimension::new(groundwork_core::DimensionKind::Overworld, -64, 320, 1);
+        let tile = dim.ensure_tile(0, 0);
+        for y in 0..groundwork_core::TILE_SIZE {
+            for x in 0..groundwork_core::TILE_SIZE {
+                tile.set_height(x, y, 64.0);
+                tile.set_water_level(x, y, 62);
+            }
+        }
+
+        let brush = Brush {
+            radius: 6.0,
+            falloff: Falloff::Constant,
+            ..Default::default()
+        };
+        let mut stroke = StrokeState::default();
+
+        // Nibble custom layer (Objects): paints layer_strength, right-drag erases to 0.
+        let obj_layer = CustomLayer::Objects(CustomObjectLayer {
+            id: "ruins".into(),
+            name: "Ruins".into(),
+            colour: [0xcc, 0x88, 0x44],
+            pattern: OverlayPattern::Stipple,
+            objects: Vec::new(),
+            sparsity: groundwork_core::custom::DEFAULT_OBJECT_SPARSITY,
+        });
+        let obj_paint_ref = CustomLayerPaint::from_layer(&obj_layer);
+        let paint_obj = PaintSettings {
+            layer_target: LayerTarget::Custom("ruins".into()),
+            layer_strength: 11,
+            ..Default::default()
+        };
+
+        assert!(apply(
+            Tool::Layer,
+            &mut dim,
+            64,
+            64,
+            0.016,
+            false,
+            &brush,
+            &paint_obj,
+            Some(&obj_paint_ref),
+            &mut stroke,
+        )
+        .is_some());
+        assert_eq!(
+            dim.custom_layer_value_at("custom:ruins", 0, 64, 64),
+            Some(11)
+        );
+
+        assert!(apply(
+            Tool::Layer,
+            &mut dim,
+            64,
+            64,
+            0.016,
+            true,
+            &brush,
+            &paint_obj,
+            Some(&obj_paint_ref),
+            &mut stroke,
+        )
+        .is_some());
+        assert_eq!(
+            dim.custom_layer_value_at("custom:ruins", 0, 64, 64),
+            Some(0)
+        );
+
+        // Bit custom layer (GroundCover): paints 1 regardless of layer_strength, right-drag erases to 0.
+        let gc_layer = CustomLayer::GroundCover(GroundCoverLayer {
+            id: "moss_blanket".into(),
+            name: "Moss".into(),
+            colour: [0x44, 0xaa, 0x44],
+            pattern: OverlayPattern::SolidTint,
+            material: MixedMaterial::simple("minecraft:moss_block"),
+            thickness: 2,
+            edge_shape: EdgeShape::Smooth,
+            edge_width: 3,
+        });
+        let gc_paint_ref = CustomLayerPaint::from_layer(&gc_layer);
+        let paint_gc = PaintSettings {
+            layer_target: LayerTarget::Custom("moss_blanket".into()),
+            layer_strength: 12,
+            ..Default::default()
+        };
+
+        assert!(apply(
+            Tool::Layer,
+            &mut dim,
+            32,
+            32,
+            0.016,
+            false,
+            &brush,
+            &paint_gc,
+            Some(&gc_paint_ref),
+            &mut stroke,
+        )
+        .is_some());
+        assert_eq!(
+            dim.custom_layer_value_at("custom:moss_blanket", 0, 32, 32),
+            Some(1)
+        );
+
+        assert!(apply(
+            Tool::Layer,
+            &mut dim,
+            32,
+            32,
+            0.016,
+            true,
+            &brush,
+            &paint_gc,
+            Some(&gc_paint_ref),
+            &mut stroke,
+        )
+        .is_some());
+        assert_eq!(
+            dim.custom_layer_value_at("custom:moss_blanket", 0, 32, 32),
+            Some(0)
+        );
     }
 }

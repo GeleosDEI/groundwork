@@ -6,11 +6,11 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Rect, Rounding, Sense, Stroke, Vec2,
 };
 use groundwork_core::layers::{self, OverlayPattern, OverlayStyle};
-use groundwork_core::render::terrain_colour;
+use groundwork_core::render::{terrain_colour, terrain_colour_custom};
 use groundwork_core::terrain::Fidelity;
-use groundwork_core::{biomes, MaterialTarget, Terrain};
+use groundwork_core::{biomes, CustomTerrain, MaterialTarget, Terrain};
 
-fn search_box(ui: &mut egui::Ui, filter: &mut String, hint: &str) {
+pub fn search_box(ui: &mut egui::Ui, filter: &mut String, hint: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         icons::draw_inline(ui, Icon::Search, 14.0, theme::MUTED);
@@ -77,6 +77,14 @@ pub fn colour(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
+/// User action triggered from the custom terrains section of [`terrain_picker_with_custom`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerrainPickerAction {
+    None,
+    NewCustom,
+    EditCustom(u8),
+}
+
 pub fn terrain_picker(
     ui: &mut egui::Ui,
     id: &str,
@@ -84,14 +92,125 @@ pub fn terrain_picker(
     filter: &mut String,
     height: f32,
 ) {
+    let _ = terrain_picker_with_custom(ui, id, selected, filter, height, &[], false);
+}
+
+/// Terrain picker showing user-defined custom terrains (with optional create/edit
+/// controls) above the 66 built-in terrains, all searchable together.
+pub fn terrain_picker_with_custom(
+    ui: &mut egui::Ui,
+    id: &str,
+    selected: &mut Terrain,
+    filter: &mut String,
+    height: f32,
+    custom_terrains: &[CustomTerrain],
+    allow_manage: bool,
+) -> TerrainPickerAction {
+    let mut action = TerrainPickerAction::None;
     search_box(ui, filter, "Search terrain");
-    let needle = filter.to_lowercase();
+    let needle = filter.trim().to_lowercase();
     egui::ScrollArea::vertical()
         .id_salt(id)
         .max_height(height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
+
+            if allow_manage || !custom_terrains.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("CUSTOM TERRAINS")
+                        .small()
+                        .strong()
+                        .color(theme::MUTED),
+                );
+                let matching_custom: Vec<&CustomTerrain> = custom_terrains
+                    .iter()
+                    .filter(|ct| {
+                        needle.is_empty()
+                            || ct.name.to_lowercase().contains(&needle)
+                            || ct.material.primary_block().to_lowercase().contains(&needle)
+                            || format!("custom {}", ct.slot).contains(&needle)
+                    })
+                    .collect();
+
+                for ct in matching_custom {
+                    let Some(terrain) = ct.terrain() else {
+                        continue;
+                    };
+                    let is_selected = *selected == terrain;
+                    if allow_manage {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let edit_w = 24.0;
+                            let row_w = (ui.available_width() - edit_w - 4.0).max(80.0);
+                            if custom_terrain_row(
+                                ui,
+                                row_w,
+                                is_selected,
+                                colour(ct.colour),
+                                &ct.name,
+                                &format!("#{}", ct.slot),
+                            )
+                            .clicked()
+                            {
+                                *selected = terrain;
+                            }
+                            if icons::square_icon_button(
+                                ui,
+                                Icon::Edit,
+                                12.0,
+                                vec2(edit_w, 26.0),
+                                6.0,
+                                false,
+                            )
+                            .on_hover_text(format!("Edit \"{}\"", ct.name))
+                            .clicked()
+                            {
+                                action = TerrainPickerAction::EditCustom(ct.slot);
+                            }
+                        });
+                    } else if row(
+                        ui,
+                        is_selected,
+                        Some(colour(ct.colour)),
+                        &ct.name,
+                        &format!("#{}", ct.slot),
+                    )
+                    .clicked()
+                    {
+                        *selected = terrain;
+                    }
+                }
+
+                if allow_manage {
+                    ui.add_space(3.0);
+                    let slots_available = custom_terrains.len() < 96;
+                    let btn = ui
+                        .add_enabled(
+                            slots_available,
+                            egui::Button::new("+ New Custom Terrain")
+                                .min_size(vec2(ui.available_width(), 26.0)),
+                        )
+                        .on_hover_text(if slots_available {
+                            "Create a custom terrain material (slots 1–96)"
+                        } else {
+                            "All 96 custom terrain slots are in use"
+                        });
+                    if btn.clicked() {
+                        action = TerrainPickerAction::NewCustom;
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("BUILT-IN TERRAINS")
+                        .small()
+                        .strong()
+                        .color(theme::MUTED),
+                );
+            }
+
             for info in Terrain::all() {
                 if info.fidelity == Fidelity::Custom
                     || (!needle.is_empty() && !info.name.to_lowercase().contains(&needle))
@@ -115,6 +234,62 @@ pub fn terrain_picker(
                 }
             }
         });
+    action
+}
+
+/// Custom terrain selectable row with a fixed width so an edit icon button sits alongside it.
+fn custom_terrain_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    selected: bool,
+    swatch: Color32,
+    label: &str,
+    note: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect(
+            rect,
+            Rounding::same(7.0),
+            theme::ACCENT_DIM,
+            Stroke::new(1.0f32, theme::ACCENT),
+        );
+    } else if response.hovered() {
+        painter.rect_filled(rect, Rounding::same(7.0), theme::SURFACE_HOVER);
+    }
+    let sw = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0));
+    painter.rect(
+        sw,
+        Rounding::same(4.0),
+        swatch,
+        Stroke::new(1.0f32, Color32::from_white_alpha(30)),
+    );
+    let note_w = if note.is_empty() { 0.0 } else { 26.0 };
+    let text_rect = Rect::from_min_max(
+        pos2(sw.right() + 8.0, rect.top()),
+        pos2(
+            (rect.right() - 8.0 - note_w).max(sw.right() + 8.0),
+            rect.bottom(),
+        ),
+    );
+    painter.with_clip_rect(text_rect).text(
+        pos2(text_rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.5),
+        theme::TEXT,
+    );
+    if !note.is_empty() {
+        painter.text(
+            pos2(rect.right() - 6.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            note,
+            FontId::proportional(11.0),
+            theme::MUTED,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Biome chooser: the current choice up top, then search and every
@@ -343,13 +518,20 @@ const FILTER_LAYERS: [(&str, &str, Icon, Color32); 6] = [
     ),
 ];
 
-/// Display label for a [`MaterialTarget`].
-pub fn material_target_label(target: MaterialTarget) -> &'static str {
+/// Display label for a [`MaterialTarget`], resolving custom terrain names when defined.
+pub fn material_target_label(target: MaterialTarget, custom_terrains: &[CustomTerrain]) -> &str {
     match target {
         MaterialTarget::DryLand => "Dry land",
         MaterialTarget::Water => "Water",
         MaterialTarget::Lava => "Lava",
-        MaterialTarget::Terrain(t) => t.info().name,
+        MaterialTarget::Terrain(t) => {
+            if let Some(slot) = t.custom_slot() {
+                if let Some(ct) = custom_terrains.iter().find(|c| c.slot == slot) {
+                    return ct.name.as_str();
+                }
+            }
+            t.info().name
+        }
         MaterialTarget::Layer(id) => FILTER_LAYERS
             .iter()
             .find(|(lid, _, _, _)| lid.eq_ignore_ascii_case(id))
@@ -362,7 +544,7 @@ enum MaterialVisual {
     Icon(Icon, Color32),
 }
 
-fn material_visual(target: MaterialTarget) -> MaterialVisual {
+fn material_visual(target: MaterialTarget, custom_terrains: &[CustomTerrain]) -> MaterialVisual {
     match target {
         MaterialTarget::DryLand => MaterialVisual::Icon(Icon::PresetContinent, theme::ACCENT),
         MaterialTarget::Water => {
@@ -371,7 +553,9 @@ fn material_visual(target: MaterialTarget) -> MaterialVisual {
         MaterialTarget::Lava => {
             MaterialVisual::Icon(Icon::Lava, Color32::from_rgb(0xfb, 0x92, 0x3c))
         }
-        MaterialTarget::Terrain(t) => MaterialVisual::Swatch(colour(terrain_colour(t))),
+        MaterialTarget::Terrain(t) => {
+            MaterialVisual::Swatch(colour(terrain_colour_custom(t, custom_terrains)))
+        }
         MaterialTarget::Layer(id) => FILTER_LAYERS
             .iter()
             .find(|(lid, _, _, _)| lid.eq_ignore_ascii_case(id))
@@ -398,8 +582,13 @@ fn paint_material_visual(painter: &egui::Painter, rect: Rect, visual: MaterialVi
     }
 }
 
-fn material_row(ui: &mut egui::Ui, selected: bool, target: MaterialTarget) -> egui::Response {
-    let label = material_target_label(target);
+fn material_row(
+    ui: &mut egui::Ui,
+    selected: bool,
+    target: MaterialTarget,
+    custom_terrains: &[CustomTerrain],
+) -> egui::Response {
+    let label = material_target_label(target, custom_terrains);
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
     let painter = ui.painter();
     if selected {
@@ -414,7 +603,7 @@ fn material_row(ui: &mut egui::Ui, selected: bool, target: MaterialTarget) -> eg
     }
     let icon_rect =
         Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(14.0, 14.0));
-    paint_material_visual(painter, icon_rect, material_visual(target));
+    paint_material_visual(painter, icon_rect, material_visual(target, custom_terrains));
     painter.text(
         pos2(icon_rect.right() + 7.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -436,6 +625,7 @@ pub fn material_target_picker(
     id_salt: &str,
     selected: &mut MaterialTarget,
     search: &mut String,
+    custom_terrains: &[CustomTerrain],
 ) -> bool {
     let popup_id = ui.make_persistent_id(id_salt);
     let is_open = ui.memory(|m| m.is_popup_open(popup_id));
@@ -458,7 +648,7 @@ pub fn material_target_picker(
 
         let icon_rect =
             Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(13.0, 13.0));
-        paint_material_visual(p, icon_rect, material_visual(*selected));
+        paint_material_visual(p, icon_rect, material_visual(*selected, custom_terrains));
 
         // Clip label so long terrain names never collide with the chevron.
         let text_rect = Rect::from_min_max(
@@ -468,7 +658,7 @@ pub fn material_target_picker(
         p.with_clip_rect(text_rect).text(
             pos2(text_rect.left(), rect.center().y),
             Align2::LEFT_CENTER,
-            material_target_label(*selected),
+            material_target_label(*selected, custom_terrains),
             FontId::proportional(13.0),
             theme::TEXT,
         );
@@ -533,7 +723,9 @@ pub fn material_target_picker(
                                 .color(theme::MUTED),
                         );
                         for (target, _, _) in matching_fluids {
-                            if material_row(ui, *selected == target, target).clicked() {
+                            if material_row(ui, *selected == target, target, custom_terrains)
+                                .clicked()
+                            {
                                 *selected = target;
                                 changed = true;
                                 ui.memory_mut(|m| m.close_popup());
@@ -562,10 +754,38 @@ pub fn material_target_picker(
                         );
                         for &&(id, _, _, _) in &matching_layers {
                             let target = MaterialTarget::Layer(id);
-                            if material_row(ui, *selected == target, target).clicked() {
+                            if material_row(ui, *selected == target, target, custom_terrains)
+                                .clicked()
+                            {
                                 *selected = target;
                                 changed = true;
                                 ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    let matching_custom_terrains: Vec<_> = custom_terrains
+                        .iter()
+                        .filter(|ct| matches(&ct.name, ct.material.primary_block()))
+                        .collect();
+                    if !matching_custom_terrains.is_empty() {
+                        ui.label(
+                            egui::RichText::new("CUSTOM TERRAIN")
+                                .small()
+                                .strong()
+                                .color(theme::MUTED),
+                        );
+                        for ct in matching_custom_terrains {
+                            if let Some(terrain) = ct.terrain() {
+                                let target = MaterialTarget::Terrain(terrain);
+                                if material_row(ui, *selected == target, target, custom_terrains)
+                                    .clicked()
+                                {
+                                    *selected = target;
+                                    changed = true;
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
                             }
                         }
                         ui.add_space(4.0);
@@ -586,7 +806,9 @@ pub fn material_target_picker(
                         );
                         for info in matching_terrains {
                             let target = MaterialTarget::Terrain(info.terrain);
-                            if material_row(ui, *selected == target, target).clicked() {
+                            if material_row(ui, *selected == target, target, custom_terrains)
+                                .clicked()
+                            {
                                 *selected = target;
                                 changed = true;
                                 ui.memory_mut(|m| m.close_popup());
@@ -673,4 +895,35 @@ pub fn overlay_legend(ui: &mut egui::Ui, style: OverlayStyle) {
         }
         ui.label(egui::RichText::new(label).small().color(theme::TEXT));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use groundwork_core::MixedMaterial;
+
+    #[test]
+    fn material_target_label_resolves_custom_terrain_names() {
+        let custom = vec![CustomTerrain {
+            slot: 2,
+            name: "Volcanic Basalt".into(),
+            colour: [0x33, 0x33, 0x38],
+            material: MixedMaterial::simple("minecraft:basalt"),
+            default_biome: 1,
+        }];
+        let t2 = Terrain::from_custom_slot(2).unwrap();
+        let t5 = Terrain::from_custom_slot(5).unwrap();
+        assert_eq!(
+            material_target_label(MaterialTarget::Terrain(t2), &custom),
+            "Volcanic Basalt"
+        );
+        assert_eq!(
+            material_target_label(MaterialTarget::Terrain(t5), &custom),
+            t5.info().name
+        );
+        assert_eq!(
+            material_target_label(MaterialTarget::DryLand, &custom),
+            "Dry land"
+        );
+    }
 }

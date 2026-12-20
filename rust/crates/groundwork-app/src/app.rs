@@ -1,17 +1,26 @@
 //! Application state and the per-frame UI.
 
 use crate::canvas::{BrushOutline, BrushOverlay, MapView, Overlay};
-use crate::dialogs::{self, Dialog, ExportForm, NewWorldForm, Outcome, PendingAction};
+use crate::dialogs::{
+    self, CrudOutcome, CustomObjectLayerForm, CustomTerrainForm, Dialog, ExportForm,
+    GroundCoverLayerForm, NewWorldForm, Outcome, PendingAction, PlantsLayerForm,
+};
 use crate::icons::{self, Icon};
 use crate::theme;
-use crate::tools::{self, Brush, BrushShape, PaintSettings, StrokeState, Tool};
-use crate::widgets;
+use crate::tools::{
+    self, Brush, BrushShape, CustomLayerPaint, LayerTarget, PaintSettings, StrokeState, Tool,
+};
+use crate::widgets::{self, TerrainPickerAction};
 use eframe::egui::{self, vec2, Key, KeyboardShortcut, Modifiers, PointerButton, RichText, Sense};
 use groundwork_core::brush::{self, CustomBrush};
 use groundwork_core::erosion::{self, ErosionOptions};
 use groundwork_core::generate::generate;
+use groundwork_core::layers::DataSize;
 use groundwork_core::ops::{self, Falloff};
-use groundwork_core::{biomes, layers, Dimension, DimensionKind, GameMode, World};
+use groundwork_core::render::{self, RenderCustom};
+use groundwork_core::{
+    biomes, layers, CustomLayer, Dimension, DimensionKind, GameMode, Terrain, World,
+};
 use groundwork_export::{ExportOptions, ExportReport};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
@@ -319,6 +328,175 @@ impl App {
         self.document += 1;
         self.view.reset();
         self.stroke = None;
+        self.reconcile_paint_selection();
+    }
+
+    /// Ensures the selected custom layer / custom terrain still exists in the active world.
+    fn reconcile_paint_selection(&mut self) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        if let LayerTarget::Custom(ref id) = self.paint.layer_target {
+            if doc.world.custom_layer(id).is_none() {
+                self.paint.layer_target = LayerTarget::BuiltIn(0);
+            }
+        }
+        if let Some(slot) = self.paint.terrain.custom_slot() {
+            if doc.world.custom_terrain(slot).is_none() {
+                self.paint.terrain = Terrain::Sand;
+            }
+        }
+    }
+
+    fn save_custom_terrain(&mut self, form: &CustomTerrainForm) {
+        let Some(doc) = self.doc.as_mut() else {
+            self.dialog = None;
+            return;
+        };
+        let slot = match form.editing_slot {
+            Some(s) => s,
+            None => match dialogs::first_unused_custom_terrain_slot(&doc.world.custom_terrains) {
+                Some(s) => s,
+                None => {
+                    self.toast(ToastKind::Error, "All 96 custom terrain slots are in use.");
+                    return;
+                }
+            },
+        };
+        let ct = match form.to_custom_terrain(slot) {
+            Ok(ct) => ct,
+            Err(e) => {
+                self.toast(ToastKind::Error, e);
+                return;
+            }
+        };
+        let is_new = form.editing_slot.is_none();
+        let name = ct.name.clone();
+        let terrain = ct.terrain();
+        doc.snapshot();
+        doc.world.set_custom_terrain(ct);
+        doc.dirty = true;
+        self.view.bump_custom_rev();
+        if let Some(t) = terrain {
+            self.paint.terrain = t;
+        }
+        self.dialog = None;
+        self.toast(
+            ToastKind::Success,
+            if is_new {
+                format!("Created custom terrain \"{name}\" (#{slot})")
+            } else {
+                format!("Updated custom terrain \"{name}\"")
+            },
+        );
+    }
+
+    fn delete_custom_terrain(&mut self, slot: u8) {
+        let Some(doc) = self.doc.as_mut() else {
+            self.dialog = None;
+            return;
+        };
+        if doc.world.custom_terrain(slot).is_none() {
+            self.dialog = None;
+            return;
+        }
+        doc.snapshot();
+        let removed = doc.world.remove_custom_terrain(slot);
+        doc.dirty = true;
+        self.view.bump_custom_rev();
+        if self.paint.terrain.custom_slot() == Some(slot) {
+            self.paint.terrain = Terrain::Grass;
+        }
+        self.dialog = None;
+        if let Some(ct) = removed {
+            self.toast(
+                ToastKind::Info,
+                format!("Deleted custom terrain \"{}\"", ct.name),
+            );
+        }
+    }
+
+    fn save_custom_layer(&mut self, layer_result: Result<CustomLayer, String>, is_new: bool) {
+        let layer = match layer_result {
+            Ok(l) => l,
+            Err(e) => {
+                self.toast(ToastKind::Error, e);
+                return;
+            }
+        };
+        let Some(doc) = self.doc.as_mut() else {
+            self.dialog = None;
+            return;
+        };
+        let id = layer.id().to_owned();
+        let name = layer.name().to_owned();
+        doc.snapshot();
+        let ok = if is_new {
+            doc.world.add_custom_layer(layer)
+        } else {
+            doc.world.update_custom_layer(layer)
+        };
+        if !ok {
+            doc.undo.pop();
+            self.toast(
+                ToastKind::Error,
+                format!("Couldn't save custom layer \"{name}\"."),
+            );
+            return;
+        }
+        doc.dirty = true;
+        self.view.bump_custom_rev();
+        self.paint.layer_target = LayerTarget::Custom(id);
+        self.view.view = render::View::Terrain;
+        self.dialog = None;
+        self.toast(
+            ToastKind::Success,
+            if is_new {
+                format!("Created custom layer \"{name}\"")
+            } else {
+                format!("Updated custom layer \"{name}\"")
+            },
+        );
+    }
+
+    fn delete_custom_layer(&mut self, id: &str) {
+        let Some(doc) = self.doc.as_mut() else {
+            self.dialog = None;
+            return;
+        };
+        if doc.world.custom_layer(id).is_none() {
+            self.dialog = None;
+            return;
+        }
+        doc.snapshot();
+        let removed = doc.world.remove_custom_layer(id);
+        doc.dirty = true;
+        self.view.bump_custom_rev();
+        if self.paint.custom_layer_id() == Some(id) {
+            self.paint.layer_target = LayerTarget::BuiltIn(0);
+        }
+        self.dialog = None;
+        if let Some(layer) = removed {
+            self.toast(
+                ToastKind::Info,
+                format!("Deleted custom layer \"{}\"", layer.name()),
+            );
+        }
+    }
+
+    fn open_edit_custom_layer(&mut self, id: &str) {
+        let Some(layer) = self.doc.as_ref().and_then(|d| d.world.custom_layer(id)) else {
+            return;
+        };
+        self.dialog = Some(match layer {
+            CustomLayer::Objects(l) => {
+                Dialog::CustomObjectLayer(CustomObjectLayerForm::from_existing(l))
+            }
+            CustomLayer::GroundCover(l) => {
+                Dialog::GroundCoverLayer(GroundCoverLayerForm::from_existing(l))
+            }
+            CustomLayer::Plants(l) => Dialog::PlantsLayer(PlantsLayerForm::from_existing(l)),
+        });
     }
 
     fn create_world(&mut self, form: &NewWorldForm) {
@@ -575,8 +753,10 @@ impl App {
         if self.erode_job.is_some() {
             return;
         }
-        if let Some(doc) = self.doc.as_mut() {
-            doc.undo();
+        let changed = self.doc.as_mut().is_some_and(Document::undo);
+        if changed {
+            self.view.bump_custom_rev();
+            self.reconcile_paint_selection();
         }
     }
 
@@ -584,8 +764,10 @@ impl App {
         if self.erode_job.is_some() {
             return;
         }
-        if let Some(doc) = self.doc.as_mut() {
-            doc.redo();
+        let changed = self.doc.as_mut().is_some_and(Document::redo);
+        if changed {
+            self.view.bump_custom_rev();
+            self.reconcile_paint_selection();
         }
     }
 
@@ -1114,6 +1296,10 @@ impl App {
                 });
 
                 ui.label(RichText::new("Material").small().color(theme::MUTED));
+                let custom_terrains = self
+                    .doc
+                    .as_ref()
+                    .map_or(&[][..], |d| d.world.custom_terrains.as_slice());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.add_sized(
@@ -1125,6 +1311,7 @@ impl App {
                         "filter_only_on",
                         &mut self.brush.filter.only_on_target,
                         &mut self.only_on_search,
+                        custom_terrains,
                     ) {
                         self.brush.filter.only_on_enabled = true;
                     }
@@ -1140,6 +1327,7 @@ impl App {
                         "filter_except_on",
                         &mut self.brush.filter.except_on_target,
                         &mut self.except_on_search,
+                        custom_terrains,
                     ) {
                         self.brush.filter.except_on_enabled = true;
                     }
@@ -1180,15 +1368,49 @@ impl App {
 
                         match self.tool {
                             Tool::Terrain => {
-                                theme::card(ui, "Terrain", |ui| {
-                                    widgets::terrain_picker(
+                                let allow_manage = self.doc.is_some();
+                                let action = theme::card(ui, "Terrain", |ui| {
+                                    let custom_terrains = self
+                                        .doc
+                                        .as_ref()
+                                        .map_or(&[][..], |d| d.world.custom_terrains.as_slice());
+                                    widgets::terrain_picker_with_custom(
                                         ui,
                                         "inspector_terrain",
                                         &mut self.paint.terrain,
                                         &mut self.paint.terrain_filter,
-                                        320.0,
-                                    );
+                                        360.0,
+                                        custom_terrains,
+                                        allow_manage,
+                                    )
                                 });
+                                match action {
+                                    TerrainPickerAction::None => {}
+                                    TerrainPickerAction::NewCustom => {
+                                        if let Some(doc) = &self.doc {
+                                            if let Some(slot) =
+                                                dialogs::first_unused_custom_terrain_slot(
+                                                    &doc.world.custom_terrains,
+                                                )
+                                            {
+                                                self.dialog = Some(Dialog::CustomTerrain(
+                                                    CustomTerrainForm::new_for_slot(slot),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    TerrainPickerAction::EditCustom(slot) => {
+                                        if let Some(ct) = self
+                                            .doc
+                                            .as_ref()
+                                            .and_then(|d| d.world.custom_terrain(slot))
+                                        {
+                                            self.dialog = Some(Dialog::CustomTerrain(
+                                                CustomTerrainForm::from_existing(ct),
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                             Tool::Layer => {
                                 theme::card(ui, "Layer", |ui| {
@@ -1238,14 +1460,14 @@ impl App {
                                         };
                                         let chosen = icons::icon_selectable(
                                             ui,
-                                            self.paint.layer == i,
+                                            self.paint.layer_target == LayerTarget::BuiltIn(i),
                                             icon,
                                             Some(color),
                                             label,
                                         )
                                         .clicked();
                                         if chosen {
-                                            self.paint.layer = i;
+                                            self.paint.layer_target = LayerTarget::BuiltIn(i);
                                             // Biomes only appear in biome view; all other layers
                                             // (surface features and underground overlays) appear
                                             // in terrain view.
@@ -1253,39 +1475,276 @@ impl App {
                                         }
                                     }
                                 });
-                                let layer = self.paint.layer_def();
-                                if layer.size == layers::DataSize::Nibble {
-                                    let hint = match layer.id {
-                                        "Resources" => "8 is WorldPainter's normal amount; 15 is nearly twice as rich; right-drag removes",
-                                        "Caverns" => "higher hollows out more rock; right-drag removes",
-                                        _ => "15 is a dense forest; right-drag clears trees",
-                                    };
+
+                                if self.doc.is_some() {
                                     ui.add_space(6.0);
-                                    theme::card(ui, "Strength", |ui| {
-                                        ui.spacing_mut().slider_width = ui.available_width() - 60.0;
-                                        ui.add(egui::Slider::new(&mut self.paint.layer_strength, 1..=15));
-                                        if let Some(style) = layer.overlay {
-                                            widgets::overlay_legend(ui, style);
+                                    let mut new_objects = false;
+                                    let mut new_ground_cover = false;
+                                    let mut new_plants = false;
+                                    let mut select_custom_id: Option<String> = None;
+                                    let mut edit_custom_id: Option<String> = None;
+                                    let mut delete_custom_id: Option<String> = None;
+
+                                    theme::card(ui, "Custom Layers", |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                            if ui.small_button("+ Objects").clicked() {
+                                                new_objects = true;
+                                            }
+                                            if ui.small_button("+ Ground Cover").clicked() {
+                                                new_ground_cover = true;
+                                            }
+                                            if ui.small_button("+ Plants").clicked() {
+                                                new_plants = true;
+                                            }
+                                        });
+
+                                        let custom_layers = self
+                                            .doc
+                                            .as_ref()
+                                            .map_or(&[][..], |d| d.world.custom_layers.as_slice());
+                                        if custom_layers.is_empty() {
+                                            ui.label(
+                                                RichText::new(
+                                                    "No custom layers yet. Create Objects, Ground Cover, or Plants above.",
+                                                )
+                                                .small()
+                                                .color(theme::MUTED),
+                                            );
+                                        } else {
+                                            ui.spacing_mut().item_spacing.y = 3.0;
+                                            for layer in custom_layers {
+                                                let id = layer.id();
+                                                let selected =
+                                                    self.paint.custom_layer_id() == Some(id);
+                                                let badge = match layer {
+                                                    CustomLayer::Objects(_) => "OBJ",
+                                                    CustomLayer::GroundCover(_) => "COV",
+                                                    CustomLayer::Plants(_) => "PLT",
+                                                };
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                                    let btn_w = 22.0;
+                                                    let row_w =
+                                                        (ui.available_width() - btn_w * 2.0 - 6.0)
+                                                            .max(90.0);
+                                                    let (rect, resp) = ui.allocate_exact_size(
+                                                        vec2(row_w, 26.0),
+                                                        Sense::click(),
+                                                    );
+                                                    if ui.is_rect_visible(rect) {
+                                                        let p = ui.painter();
+                                                        if selected {
+                                                            p.rect(
+                                                                rect,
+                                                                egui::Rounding::same(6.0),
+                                                                theme::ACCENT_DIM,
+                                                                egui::Stroke::new(
+                                                                    1.0_f32,
+                                                                    theme::ACCENT,
+                                                                ),
+                                                            );
+                                                        } else if resp.hovered() {
+                                                            p.rect_filled(
+                                                                rect,
+                                                                egui::Rounding::same(6.0),
+                                                                theme::SURFACE_HOVER,
+                                                            );
+                                                        }
+                                                        let sw = egui::Rect::from_center_size(
+                                                            egui::pos2(
+                                                                rect.left() + 13.0,
+                                                                rect.center().y,
+                                                            ),
+                                                            vec2(12.0, 12.0),
+                                                        );
+                                                        p.rect(
+                                                            sw,
+                                                            egui::Rounding::same(3.0),
+                                                            widgets::colour(layer.colour()),
+                                                            egui::Stroke::new(
+                                                                1.0_f32,
+                                                                egui::Color32::from_white_alpha(40),
+                                                            ),
+                                                        );
+                                                        let badge_right = rect.right() - 5.0;
+                                                        p.text(
+                                                            egui::pos2(
+                                                                badge_right,
+                                                                rect.center().y,
+                                                            ),
+                                                            egui::Align2::RIGHT_CENTER,
+                                                            badge,
+                                                            egui::FontId::proportional(10.0),
+                                                            theme::MUTED,
+                                                        );
+                                                        let text_rect = egui::Rect::from_min_max(
+                                                            egui::pos2(sw.right() + 6.0, rect.top()),
+                                                            egui::pos2(
+                                                                (badge_right - 28.0)
+                                                                    .max(sw.right() + 6.0),
+                                                                rect.bottom(),
+                                                            ),
+                                                        );
+                                                        p.with_clip_rect(text_rect).text(
+                                                            egui::pos2(
+                                                                text_rect.left(),
+                                                                rect.center().y,
+                                                            ),
+                                                            egui::Align2::LEFT_CENTER,
+                                                            layer.name(),
+                                                            egui::FontId::proportional(13.0),
+                                                            if selected {
+                                                                egui::Color32::WHITE
+                                                            } else {
+                                                                theme::TEXT
+                                                            },
+                                                        );
+                                                    }
+                                                    if resp
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        select_custom_id = Some(id.to_owned());
+                                                    }
+                                                    if icons::square_icon_button(
+                                                        ui,
+                                                        Icon::Edit,
+                                                        11.0,
+                                                        vec2(btn_w, 24.0),
+                                                        5.0,
+                                                        false,
+                                                    )
+                                                    .on_hover_text(format!("Edit \"{}\"", layer.name()))
+                                                    .clicked()
+                                                    {
+                                                        edit_custom_id = Some(id.to_owned());
+                                                    }
+                                                    if icons::square_icon_button(
+                                                        ui,
+                                                        Icon::Close,
+                                                        10.0,
+                                                        vec2(btn_w, 24.0),
+                                                        5.0,
+                                                        false,
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "Delete \"{}\"",
+                                                        layer.name()
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        delete_custom_id = Some(id.to_owned());
+                                                    }
+                                                });
+                                            }
                                         }
-                                        ui.label(RichText::new(hint).small().color(theme::MUTED));
                                     });
+
+                                    if new_objects {
+                                        self.dialog = Some(Dialog::CustomObjectLayer(
+                                            CustomObjectLayerForm::default(),
+                                        ));
+                                    } else if new_ground_cover {
+                                        self.dialog = Some(Dialog::GroundCoverLayer(
+                                            GroundCoverLayerForm::default(),
+                                        ));
+                                    } else if new_plants {
+                                        self.dialog = Some(Dialog::PlantsLayer(
+                                            PlantsLayerForm::default(),
+                                        ));
+                                    } else if let Some(id) = select_custom_id {
+                                        self.paint.layer_target = LayerTarget::Custom(id);
+                                        self.view.view = render::View::Terrain;
+                                    } else if let Some(id) = edit_custom_id {
+                                        self.open_edit_custom_layer(&id);
+                                    } else if let Some(id) = delete_custom_id {
+                                        self.delete_custom_layer(&id);
+                                    }
                                 }
-                                if self.paint.layer_def().id == layers::BIOME.id {
-                                    ui.add_space(6.0);
-                                    theme::card(ui, "Biome", |ui| {
-                                        widgets::biome_picker(
-                                            ui,
-                                            &mut self.paint.biome,
-                                            &mut self.paint.biome_filter,
-                                        );
-                                        ui.label(
-                                            RichText::new(
-                                                "Paints solid areas. Right-drag sets them back to Automatic. B switches between biome and terrain view.",
-                                            )
-                                            .small()
-                                            .color(theme::MUTED),
-                                        );
-                                    });
+
+                                if let Some(layer) = self.paint.built_in_layer_def() {
+                                    if layer.size == layers::DataSize::Nibble {
+                                        let hint = match layer.id {
+                                            "Resources" => "8 is WorldPainter's normal amount; 15 is nearly twice as rich; right-drag removes",
+                                            "Caverns" => "higher hollows out more rock; right-drag removes",
+                                            _ => "15 is a dense forest; right-drag clears trees",
+                                        };
+                                        ui.add_space(6.0);
+                                        theme::card(ui, "Strength", |ui| {
+                                            ui.spacing_mut().slider_width =
+                                                ui.available_width() - 60.0;
+                                            ui.add(egui::Slider::new(
+                                                &mut self.paint.layer_strength,
+                                                1..=15,
+                                            ));
+                                            if let Some(style) = layer.overlay {
+                                                widgets::overlay_legend(ui, style);
+                                            }
+                                            ui.label(
+                                                RichText::new(hint).small().color(theme::MUTED),
+                                            );
+                                        });
+                                    }
+                                    if layer.id == layers::BIOME.id {
+                                        ui.add_space(6.0);
+                                        theme::card(ui, "Biome", |ui| {
+                                            widgets::biome_picker(
+                                                ui,
+                                                &mut self.paint.biome,
+                                                &mut self.paint.biome_filter,
+                                            );
+                                            ui.label(
+                                                RichText::new(
+                                                    "Paints solid areas. Right-drag sets them back to Automatic. B switches between biome and terrain view.",
+                                                )
+                                                .small()
+                                                .color(theme::MUTED),
+                                            );
+                                        });
+                                    }
+                                } else if let Some(custom_id) = self.paint.custom_layer_id() {
+                                    if let Some(layer) = self
+                                        .doc
+                                        .as_ref()
+                                        .and_then(|d| d.world.custom_layer(custom_id))
+                                    {
+                                        let style = layer.overlay_style();
+                                        let data_size = layer.data_size();
+                                        let hint = match layer {
+                                            CustomLayer::Objects(_) => "Higher density places more objects; right-drag clears",
+                                            CustomLayer::Plants(_) => "Higher density places more plants; right-drag clears",
+                                            CustomLayer::GroundCover(_) => "Drag to paint ground cover; right-drag erases",
+                                        };
+                                        ui.add_space(6.0);
+                                        if data_size == DataSize::Nibble {
+                                            theme::card(ui, "Strength", |ui| {
+                                                ui.spacing_mut().slider_width =
+                                                    ui.available_width() - 60.0;
+                                                ui.add(egui::Slider::new(
+                                                    &mut self.paint.layer_strength,
+                                                    1..=15,
+                                                ));
+                                                widgets::overlay_legend(ui, style);
+                                                ui.label(
+                                                    RichText::new(hint)
+                                                        .small()
+                                                        .color(theme::MUTED),
+                                                );
+                                            });
+                                        } else {
+                                            theme::card(ui, "Overlay", |ui| {
+                                                widgets::overlay_legend(ui, style);
+                                                ui.label(
+                                                    RichText::new(hint)
+                                                        .small()
+                                                        .color(theme::MUTED),
+                                                );
+                                            });
+                                        }
+                                    }
                                 }
                             }
                             Tool::Water => {
@@ -1533,9 +1992,10 @@ impl App {
                         ui.label(muted(text));
                         ui.add_space(6.0);
                     };
-                    let dim = self.doc.as_ref().and_then(|d| d.world.dimension(OVERWORLD));
-                    match (self.hover, dim) {
-                        (Some((x, y)), Some(dim)) if dim.contains(x, y) => {
+                    let world = self.doc.as_ref().map(|d| &d.world);
+                    let dim = world.and_then(|w| w.dimension(OVERWORLD));
+                    match (self.hover, world, dim) {
+                        (Some((x, y)), Some(world), Some(dim)) if dim.contains(x, y) => {
                             let h = dim.height_at(x, y).unwrap();
                             let water = dim.water_level_at(x, y).unwrap();
                             let terrain = dim.terrain_at(x, y).unwrap();
@@ -1549,7 +2009,12 @@ impl App {
                                     format!("water {water} (depth {})", water - h.round() as i32),
                                 );
                             }
-                            stat(ui, Icon::Terrain, format!("{terrain}"));
+                            let terrain_name = terrain
+                                .custom_slot()
+                                .and_then(|slot| world.custom_terrain(slot))
+                                .map(|ct| ct.name.clone())
+                                .unwrap_or_else(|| format!("{terrain}"));
+                            stat(ui, Icon::Terrain, terrain_name);
                             if let Some(id) = groundwork_core::render::column_biome(dim, x, y) {
                                 let auto = if biome == biomes::BIOME_AUTO {
                                     " (auto)"
@@ -1573,8 +2038,28 @@ impl App {
                             {
                                 stat(ui, Icon::Caverns, format!("caverns {caverns}"));
                             }
+                            for layer in &world.custom_layers {
+                                if let Some(val) = dim
+                                    .custom_layer_value_at(&layer.layer_key(), 0, x, y)
+                                    .filter(|&v| v > 0)
+                                {
+                                    let text = if layer.data_size() == DataSize::Nibble {
+                                        format!("{} {val}", layer.name())
+                                    } else {
+                                        layer.name().to_owned()
+                                    };
+                                    icons::draw_inline(
+                                        ui,
+                                        Icon::Layer,
+                                        12.0,
+                                        widgets::colour(layer.colour()),
+                                    );
+                                    ui.label(muted(text));
+                                    ui.add_space(6.0);
+                                }
+                            }
                         }
-                        (Some((x, y)), _) => {
+                        (Some((x, y)), _, _) => {
                             stat(ui, Icon::Pin, format!("{x}, {y} · outside the map"));
                         }
                         _ => {}
@@ -1693,6 +2178,11 @@ impl App {
                         doc.snapshot();
                     }
                     let stroke = self.stroke.get_or_insert_with(StrokeState::default);
+                    let active_custom = self
+                        .paint
+                        .custom_layer_id()
+                        .and_then(|id| doc.world.custom_layer(id))
+                        .map(CustomLayerPaint::from_layer);
                     let dim = doc.world.dimension_mut(OVERWORLD).unwrap();
                     match self.tool {
                         Tool::Spawn if first => {
@@ -1740,6 +2230,7 @@ impl App {
                                 secondary,
                                 &self.brush,
                                 &self.paint,
+                                active_custom.as_ref(),
                                 stroke,
                             ) {
                                 self.view.invalidate_area(x0, y0, x1, y1);
@@ -1774,7 +2265,11 @@ impl App {
             spawn: doc.world.spawn,
             brush,
         };
-        self.view.draw(&ctx, &painter, rect, dim, &overlay);
+        let custom = RenderCustom {
+            terrains: &doc.world.custom_terrains,
+            layers: &doc.world.custom_layers,
+        };
+        self.view.draw(&ctx, &painter, rect, dim, custom, &overlay);
         if response.hovered() {
             ctx.set_cursor_icon(if panning || space {
                 egui::CursorIcon::Grab
@@ -1966,6 +2461,108 @@ impl App {
                             if is_quit {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
+                        }
+                    }
+                }
+            }
+            Dialog::CustomTerrain(form) => match form.show(ctx) {
+                CrudOutcome::Open => {}
+                CrudOutcome::Cancel => self.dialog = None,
+                CrudOutcome::Save => {
+                    let form = form.clone();
+                    self.save_custom_terrain(&form);
+                }
+                CrudOutcome::Delete => {
+                    if let Some(slot) = form.editing_slot {
+                        self.delete_custom_terrain(slot);
+                    } else {
+                        self.dialog = None;
+                    }
+                }
+            },
+            Dialog::CustomObjectLayer(form) => {
+                let outcome = form.show(ctx);
+                let errors = std::mem::take(&mut form.import_errors);
+                let form_snapshot = matches!(outcome, CrudOutcome::Save).then(|| form.clone());
+                let delete_id = matches!(outcome, CrudOutcome::Delete)
+                    .then(|| form.editing_id.clone())
+                    .flatten();
+                for err in errors {
+                    self.toast(ToastKind::Error, err);
+                }
+                match outcome {
+                    CrudOutcome::Open => {}
+                    CrudOutcome::Cancel => self.dialog = None,
+                    CrudOutcome::Save => {
+                        if let Some(f) = form_snapshot {
+                            let is_new = f.editing_id.is_none();
+                            let id = f.editing_id.clone().unwrap_or_else(|| {
+                                let existing = self
+                                    .doc
+                                    .as_ref()
+                                    .map_or(&[][..], |d| d.world.custom_layers.as_slice());
+                                dialogs::generate_custom_layer_id(&f.name, existing)
+                            });
+                            self.save_custom_layer(f.to_custom_layer(id), is_new);
+                        }
+                    }
+                    CrudOutcome::Delete => {
+                        if let Some(id) = delete_id {
+                            self.delete_custom_layer(&id);
+                        } else {
+                            self.dialog = None;
+                        }
+                    }
+                }
+            }
+            Dialog::GroundCoverLayer(form) => {
+                let outcome = form.show(ctx);
+                match outcome {
+                    CrudOutcome::Open => {}
+                    CrudOutcome::Cancel => self.dialog = None,
+                    CrudOutcome::Save => {
+                        let f = form.clone();
+                        let is_new = f.editing_id.is_none();
+                        let id = f.editing_id.clone().unwrap_or_else(|| {
+                            let existing = self
+                                .doc
+                                .as_ref()
+                                .map_or(&[][..], |d| d.world.custom_layers.as_slice());
+                            dialogs::generate_custom_layer_id(&f.name, existing)
+                        });
+                        self.save_custom_layer(f.to_custom_layer(id), is_new);
+                    }
+                    CrudOutcome::Delete => {
+                        if let Some(id) = form.editing_id.clone() {
+                            self.delete_custom_layer(&id);
+                        } else {
+                            self.dialog = None;
+                        }
+                    }
+                }
+            }
+            Dialog::PlantsLayer(form) => {
+                let outcome = form.show(ctx);
+                match outcome {
+                    CrudOutcome::Open => {}
+                    CrudOutcome::Cancel => self.dialog = None,
+                    CrudOutcome::Save => {
+                        let f = form.clone();
+                        let is_new = f.editing_id.is_none();
+                        let id = f.editing_id.clone().unwrap_or_else(|| {
+                            let existing = self
+                                .doc
+                                .as_ref()
+                                .map_or(&[][..], |d| d.world.custom_layers.as_slice());
+                            dialogs::generate_custom_layer_id(&f.name, existing)
+                        });
+                        self.save_custom_layer(f.to_custom_layer(id), is_new);
+                    }
+                    CrudOutcome::Delete => {
+                        if let Some(id) = form.editing_id.clone() {
+                            self.delete_custom_layer(&id);
+                        } else {
+                            self.dialog = None;
                         }
                     }
                 }

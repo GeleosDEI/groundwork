@@ -67,6 +67,9 @@ pub enum Icon {
     Info,
     Success,
     Warning,
+    // Actions
+    Edit,
+    Close,
 }
 
 /// Paints `icon` scaled cleanly inside `rect`.
@@ -596,6 +599,19 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
             painter.line_segment([p(0.50, 0.36), p(0.50, 0.58)], stroke);
             painter.circle_filled(p(0.50, 0.70), (s * 0.065).max(1.2), color);
+        }
+
+        Icon::Edit => {
+            // Angled pencil from top-right down to bottom-left tip.
+            painter.line_segment([p(0.76, 0.24), p(0.32, 0.68)], stroke);
+            let tip = vec![p(0.32, 0.68), p(0.20, 0.80), p(0.38, 0.74)];
+            painter.add(Shape::convex_polygon(tip, color, Stroke::NONE));
+            painter.line_segment([p(0.64, 0.18), p(0.82, 0.36)], thin);
+        }
+
+        Icon::Close => {
+            painter.line_segment([p(0.24, 0.24), p(0.76, 0.76)], stroke);
+            painter.line_segment([p(0.76, 0.24), p(0.24, 0.76)], stroke);
         }
     }
 }
