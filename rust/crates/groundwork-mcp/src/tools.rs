@@ -564,12 +564,8 @@ impl Server {
     }
 
     fn render_preview(&self, a: &Args) -> Result<Output, String> {
-        let dim = self
-            .world
-            .as_ref()
-            .ok_or(NO_WORLD)?
-            .dimension(DimensionKind::Overworld)
-            .unwrap();
+        let world = self.world.as_ref().ok_or(NO_WORLD)?;
+        let dim = world.dimension(DimensionKind::Overworld).unwrap();
         let scale = a.i32("scale")?.unwrap_or(1).max(1) as u32;
         let max_size = a.i32("max_size")?.unwrap_or(512).clamp(64, 2048) as u32;
         let view = match a.str("view")?.unwrap_or("terrain") {
@@ -577,8 +573,19 @@ impl Server {
             "biomes" => render::View::Biomes,
             other => return Err(format!("unknown view {other:?}; use terrain or biomes")),
         };
-        let (image, scale) =
-            render::render_view(dim, scale, max_size, view).ok_or("the world has no tiles")?;
+        let custom = render::RenderCustom {
+            terrains: &world.custom_terrains,
+            layers: &world.custom_layers,
+        };
+        let (image, scale) = render::render_view_custom(
+            dim,
+            scale,
+            max_size,
+            view,
+            render::LayerOverlay::default_for_view(view),
+            custom,
+        )
+        .ok_or("the world has no tiles")?;
         let extent = dim.extent().unwrap();
         let png = image
             .to_png()
