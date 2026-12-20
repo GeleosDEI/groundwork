@@ -155,7 +155,11 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert!(names.contains(&"create_world") && names.contains(&"export_minecraft"));
+        assert!(
+            names.contains(&"create_world")
+                && names.contains(&"export_minecraft")
+                && names.contains(&"list_brushes")
+        );
         let unknown = request(&mut server, 3, "resources/list", json!({}));
         assert_eq!(unknown["error"]["code"], -32601);
     }

@@ -1,7 +1,8 @@
 //! MCP tool definitions and their implementations.
 
-use crate::args::Args;
+use crate::args::{Args, MAX_AREA};
 use crate::base64;
+use groundwork_core::brush;
 use groundwork_core::erosion::{self, ErosionOptions};
 use groundwork_core::generate::{generate, GenerateOptions};
 use groundwork_core::ops::{self, Falloff, Shape};
@@ -66,48 +67,56 @@ impl Server {
             "list_terrains" => Ok(list_terrains()),
             "list_biomes" => Ok(list_biomes()),
             "list_layers" => Ok(list_layers()),
+            "list_brushes" => Ok(list_brushes()),
             "get_column" => self.get_column(a),
             "raise_lower" => {
-                let (shape, falloff, amount) = (
+                let (shape, falloff, amount, filter) = (
                     a.shape()?,
                     a.falloff(Falloff::Smooth)?,
                     a.req_f32("amount")?,
+                    a.filter()?,
                 );
                 self.edit(|d| {
                     Ok(format!(
                         "changed height of {} columns",
-                        ops::raise_lower(d, shape, falloff, amount)
+                        ops::raise_lower_filtered(d, &shape, falloff, amount, &filter)
                     ))
                 })
             }
             "flatten" => {
-                let (shape, falloff, height) =
-                    (a.shape()?, a.falloff(Falloff::Constant)?, a.f32("height")?);
+                let (shape, falloff, height, filter) = (
+                    a.shape()?,
+                    a.falloff(Falloff::Constant)?,
+                    a.f32("height")?,
+                    a.filter()?,
+                );
                 self.edit(|d| {
                     Ok(format!(
                         "flattened {} columns",
-                        ops::flatten(d, shape, falloff, height)
+                        ops::flatten_filtered(d, &shape, falloff, height, &filter)
                     ))
                 })
             }
             "smooth" => {
-                let (shape, falloff) = (a.shape()?, a.falloff(Falloff::Smooth)?);
+                let (shape, falloff, filter) =
+                    (a.shape()?, a.falloff(Falloff::Smooth)?, a.filter()?);
                 let iterations = a.i32("iterations")?.unwrap_or(2).clamp(1, 20) as u32;
                 self.edit(|d| {
                     Ok(format!(
                         "smoothed {} columns",
-                        ops::smooth(d, shape, falloff, iterations)
+                        ops::smooth_filtered(d, &shape, falloff, iterations, &filter)
                     ))
                 })
             }
             "erode" => self.erode(a),
             "paint_terrain" => {
-                let (shape, falloff, mask) = (a.shape()?, a.falloff(Falloff::Constant)?, a.mask()?);
+                let (shape, falloff, filter) =
+                    (a.shape()?, a.falloff(Falloff::Constant)?, a.filter()?);
                 let terrain = find_terrain(a.req_str("terrain")?)?;
                 self.edit(|d| {
                     Ok(format!(
                         "painted {} columns with {terrain}",
-                        ops::paint_terrain_masked(d, shape, falloff, terrain, mask)
+                        ops::paint_terrain_filtered(d, &shape, falloff, terrain, &filter)
                     ))
                 })
             }
@@ -125,12 +134,12 @@ impl Server {
                 })
             }
             "set_water_level" => {
-                let (shape, level) = (a.shape()?, a.req_i32("level")?);
+                let (shape, level, filter) = (a.shape()?, a.req_i32("level")?, a.filter()?);
                 let lava = a.bool("lava")?.unwrap_or(false);
                 self.edit(|d| {
                     Ok(format!(
                         "set water level of {} columns to {level}",
-                        ops::set_water_level(d, shape, level, lava)
+                        ops::set_water_level_filtered(d, &shape, level, lava, &filter)
                     ))
                 })
             }
@@ -366,10 +375,25 @@ impl Server {
         if !(0.01..=8.0).contains(&strength) {
             return Err("strength must be between 0.01 and 8 raindrops per column".into());
         }
-        // No area means the whole map. A plain rectangle is eroded in
-        // windows like the whole map; a brush fades out towards its edge.
-        let rect = a.has("x0");
-        let area = if ["x", "y", "x0", "y0", "x1", "y1"].iter().any(|k| a.has(k)) {
+        let filter = a.filter()?;
+        // No area means the whole map. An unfiltered plain rectangle uses
+        // windowed erosion like the whole map; brushes and filtered areas go
+        // through erode_shape_filtered so falloff and filter constraints apply.
+        let rect = ["x0", "y0", "x1", "y1"].iter().any(|k| a.has(k));
+        let area = if [
+            "x",
+            "y",
+            "x0",
+            "y0",
+            "x1",
+            "y1",
+            "brush",
+            "brush_name",
+            "brush_path",
+        ]
+        .iter()
+        .any(|k| a.has(k))
+        {
             let default = if rect {
                 Falloff::Constant
             } else {
@@ -389,11 +413,31 @@ impl Server {
                 threads: None,
             };
             let changed = match area {
-                None => erosion::erode(d, None, &opts),
-                Some((Shape::Rect { x0, y0, x1, y1 }, Falloff::Constant)) => {
+                None if filter.is_empty() => erosion::erode(d, None, &opts),
+                None => match d.extent() {
+                    None => 0,
+                    Some(e) => {
+                        let whole = Shape::Rect {
+                            x0: e.x0,
+                            y0: e.y0,
+                            x1: e.x1,
+                            y1: e.y1,
+                        };
+                        if whole.area() > MAX_AREA {
+                            return Err(format!(
+                                "filtered whole-map erosion area of {} columns exceeds limit {MAX_AREA}; specify a brush or rectangle",
+                                whole.area()
+                            ));
+                        }
+                        erosion::erode_shape_filtered(d, &whole, Falloff::Constant, &opts, &filter)
+                    }
+                },
+                Some((Shape::Rect { x0, y0, x1, y1 }, Falloff::Constant)) if filter.is_empty() => {
                     erosion::erode(d, Some(Extent { x0, y0, x1, y1 }), &opts)
                 }
-                Some((shape, falloff)) => erosion::erode_shape(d, shape, falloff, &opts),
+                Some((shape, falloff)) => {
+                    erosion::erode_shape_filtered(d, &shape, falloff, &opts, &filter)
+                }
             };
             Ok(format!(
                 "eroded {changed} columns in {:.1}s; use render_preview to see the result, or undo to revert",
@@ -425,12 +469,12 @@ impl Server {
                     )
                 })?
         };
-        let (shape, falloff, mask) = (a.shape()?, a.falloff(Falloff::Constant)?, a.mask()?);
+        let (shape, falloff, filter) = (a.shape()?, a.falloff(Falloff::Constant)?, a.filter()?);
         self.edit(|d| {
             Ok(format!(
                 "set {} to {value} on {} columns",
                 layer.id,
-                ops::paint_layer_masked(d, shape, falloff, layer, value, mask)
+                ops::paint_layer_filtered(d, &shape, falloff, layer, value, &filter)
             ))
         })
     }
@@ -712,6 +756,30 @@ fn list_layers() -> Output {
     text(json!({ "layers": rows }))
 }
 
+fn list_brushes_in_dir(dir: Option<&std::path::Path>) -> Value {
+    let brushes = dir.map(brush::load_brushes_from_dir).unwrap_or_default();
+    let rows: Vec<Value> = brushes
+        .iter()
+        .map(|b| {
+            json!({
+                "name": b.name,
+                "width": b.width,
+                "height": b.height,
+                "path": b.path.as_ref().map(|p| p.display().to_string()),
+            })
+        })
+        .collect();
+    json!({
+        "directory": dir.map(|d| d.display().to_string()),
+        "brushes": rows,
+    })
+}
+
+fn list_brushes() -> Output {
+    let dir = brush::default_brushes_dir();
+    text(list_brushes_in_dir(dir.as_deref()))
+}
+
 // ------------------------------------------------------------- schemas --
 
 fn brush_properties() -> Map<String, Value> {
@@ -719,8 +787,17 @@ fn brush_properties() -> Map<String, Value> {
         "x": { "type": "integer", "description": "Brush centre, east-west block coordinate" },
         "y": { "type": "integer", "description": "Brush centre, north-south block coordinate (Minecraft z)" },
         "radius": { "type": "number", "minimum": 0, "description": "Brush radius in blocks (default 0 = one column)" },
-        "brush": { "type": "string", "enum": ["circle", "square", "organic"], "description": "Brush shape (default circle); organic gives a ragged, natural outline, best for painting regions" },
-        "dry_land_only": { "type": "boolean", "description": "Only change columns above water (keeps paint off the sea and lakes)" },
+        "brush": { "type": "string", "enum": ["circle", "square", "organic", "custom"], "description": "Brush shape (default circle); organic gives a ragged outline; custom uses a greyscale PNG via brush_name or brush_path" },
+        "brush_name": { "type": "string", "description": "For brush 'custom': installed brush name from list_brushes" },
+        "brush_path": { "type": "string", "description": "For brush 'custom': direct path to a greyscale PNG brush image" },
+        "rotation": { "type": "number", "description": "For brush 'custom': clockwise rotation in degrees (default 0)" },
+        "dry_land_only": { "type": "boolean", "description": "Only change columns above water (shorthand for only_on: 'dry_land')" },
+        "above_y": { "type": "integer", "description": "Filter: only affect columns at or above this block height" },
+        "below_y": { "type": "integer", "description": "Filter: only affect columns at or below this block height" },
+        "above_slope": { "type": "number", "minimum": 0, "maximum": 89, "description": "Filter: only affect columns with slope at least this many degrees (0–89)" },
+        "below_slope": { "type": "number", "minimum": 0, "maximum": 89, "description": "Filter: only affect columns with slope at most this many degrees (0–89)" },
+        "only_on": { "type": "string", "description": "Filter: only affect matching columns ('dry_land', 'water', 'lava', 'layer:<name>', or a terrain from list_terrains)" },
+        "except_on": { "type": "string", "description": "Filter: skip matching columns ('dry_land', 'water', 'lava', 'layer:<name>', or a terrain from list_terrains)" },
         "x0": { "type": "integer", "description": "Rectangle mode: first corner x (use instead of x/y/radius)" },
         "y0": { "type": "integer", "description": "Rectangle mode: first corner y" },
         "x1": { "type": "integer", "description": "Rectangle mode: opposite corner x (inclusive)" },
@@ -783,6 +860,7 @@ pub fn definitions() -> Vec<Value> {
         tool("list_terrains", "List terrains", "Terrain types that can be painted.", none(), json!({}), &[], true),
         tool("list_biomes", "List biomes", "Biomes that can be painted with the Biome layer.", none(), json!({}), &[], true),
         tool("list_layers", "List layers", "Layers that can be painted with paint_layer.", none(), json!({}), &[], true),
+        tool("list_brushes", "List brushes", "Installed custom greyscale bitmap brushes available for brush: 'custom'.", none(), json!({}), &[], true),
         tool("get_column", "Inspect column", "Height, water level, terrain, slope and layers of one column.",
             none(), json!({ "x": { "type": "integer" }, "y": { "type": "integer" } }), &["x", "y"], true),
         tool("raise_lower", "Raise or lower", "Raise (positive amount) or lower (negative) terrain under a brush. Default falloff: smooth.",
@@ -1077,5 +1155,303 @@ mod tests {
             json!({ "path": "no-such-file.png" })
         )
         .contains("cannot read"));
+    }
+
+    fn column(server: &mut Server, x: i32, y: i32) -> Value {
+        let r = ok(server, "get_column", json!({ "x": x, "y": y }));
+        serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn write_gray_png(path: &std::path::Path, width: u32, height: u32, grays: &[u8]) {
+        let mut pixels = Vec::with_capacity(grays.len() * 4);
+        for &g in grays {
+            pixels.extend_from_slice(&[g, g, g, 255]);
+        }
+        let png = render::Image {
+            width,
+            height,
+            pixels,
+        }
+        .to_png()
+        .unwrap();
+        std::fs::write(path, png).unwrap();
+    }
+
+    #[test]
+    fn brush_filters_apply_across_all_brush_tools() {
+        let mut s = Server::default();
+        ok(
+            &mut s,
+            "create_world",
+            json!({
+                "name": "FilterTest",
+                "width_tiles": 2,
+                "length_tiles": 2,
+                "seed": 11,
+                "hilliness": 0,
+                "base_height": 70,
+                "water_level": 60,
+                "beaches": false,
+            }),
+        );
+
+        // Carve a submerged basin at (-40, 0) (height 50 < water_level 60).
+        ok(
+            &mut s,
+            "flatten",
+            json!({ "x0": -50, "y0": -10, "x1": -30, "y1": 10, "height": 50 }),
+        );
+        // raise_lower with dry_land_only must skip submerged columns and raise dry ones.
+        ok(
+            &mut s,
+            "raise_lower",
+            json!({
+                "x0": -45, "y0": -5, "x1": -20, "y1": 5,
+                "amount": 10,
+                "falloff": "constant",
+                "dry_land_only": true,
+            }),
+        );
+        assert_eq!(column(&mut s, -40, 0)["block_height"], 50);
+        assert_eq!(column(&mut s, -25, 0)["block_height"], 80);
+
+        // flatten with above_y skips height-70 columns and flattens the raised height-80 plateau.
+        ok(
+            &mut s,
+            "flatten",
+            json!({
+                "x0": -29, "y0": -5, "x1": -10, "y1": 5,
+                "height": 75,
+                "above_y": 78,
+            }),
+        );
+        assert_eq!(column(&mut s, -25, 0)["block_height"], 75);
+        assert_eq!(column(&mut s, -15, 0)["block_height"], 70);
+
+        // Paint a strip of Sand and verify smooth + set_water_level honour only_on: "sand".
+        ok(
+            &mut s,
+            "paint_terrain",
+            json!({ "x0": 10, "y0": -5, "x1": 20, "y1": 5, "terrain": "sand" }),
+        );
+        ok(
+            &mut s,
+            "raise_lower",
+            json!({ "x": 15, "y": 0, "radius": 0, "amount": 20, "falloff": "constant" }),
+        );
+        ok(
+            &mut s,
+            "raise_lower",
+            json!({ "x": 35, "y": 0, "radius": 0, "amount": 20, "falloff": "constant" }),
+        );
+        ok(
+            &mut s,
+            "smooth",
+            json!({
+                "x0": 5, "y0": -5, "x1": 40, "y1": 5,
+                "falloff": "constant",
+                "iterations": 3,
+                "only_on": "sand",
+            }),
+        );
+        assert!(column(&mut s, 15, 0)["height"].as_f64().unwrap() < 90.0);
+        assert!((column(&mut s, 35, 0)["height"].as_f64().unwrap() - 90.0).abs() < 1e-4);
+
+        ok(
+            &mut s,
+            "set_water_level",
+            json!({
+                "x0": 5, "y0": -5, "x1": 40, "y1": 5,
+                "level": 65,
+                "only_on": "sand",
+            }),
+        );
+        assert_eq!(column(&mut s, 15, 0)["water_level"], 65);
+        assert_eq!(column(&mut s, 35, 0)["water_level"], 60);
+
+        // paint_layer with below_y and paint_terrain with except_on: "layer:Frost" + above_slope.
+        ok(
+            &mut s,
+            "paint_layer",
+            json!({
+                "x0": -45, "y0": -5, "x1": -20, "y1": 5,
+                "layer": "Frost",
+                "below_y": 60,
+            }),
+        );
+        assert_eq!(column(&mut s, -40, 0)["layers"]["Frost"], 1);
+        assert_eq!(column(&mut s, -25, 0)["layers"]["Frost"], 0);
+
+        ok(
+            &mut s,
+            "paint_terrain",
+            json!({
+                "x0": -45, "y0": -5, "x1": -20, "y1": 5,
+                "terrain": "gravel",
+                "except_on": "layer:Frost",
+            }),
+        );
+        assert_eq!(column(&mut s, -40, 0)["terrain"], "GRASS");
+        assert_eq!(column(&mut s, -25, 0)["terrain"], "GRAVEL");
+
+        // Steep slope next to the spike at (35, 0) has slope ~84° (> 30°); flat (45, 0) has slope 0°.
+        ok(
+            &mut s,
+            "paint_terrain",
+            json!({
+                "x0": 30, "y0": -5, "x1": 50, "y1": 5,
+                "terrain": "rock",
+                "above_slope": 30,
+            }),
+        );
+        assert_eq!(column(&mut s, 34, 0)["terrain"], "ROCK");
+        assert_eq!(column(&mut s, 45, 0)["terrain"], "GRASS");
+
+        // below_slope paints flat (45, 0) while leaving the steep slope at (34, 0) as ROCK.
+        ok(
+            &mut s,
+            "paint_terrain",
+            json!({
+                "x0": 30, "y0": -5, "x1": 50, "y1": 5,
+                "terrain": "dirt",
+                "below_slope": 10,
+            }),
+        );
+        assert_eq!(column(&mut s, 34, 0)["terrain"], "ROCK");
+        assert_eq!(column(&mut s, 45, 0)["terrain"], "DIRT");
+
+        // erode with an impossible height filter changes 0 columns (both rect and whole-map).
+        let eroded_rect = ok(
+            &mut s,
+            "erode",
+            json!({ "x0": -50, "y0": -50, "x1": 50, "y1": 50, "above_y": 200 }),
+        );
+        assert!(eroded_rect["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("eroded 0 columns"));
+        let eroded_whole = ok(&mut s, "erode", json!({ "above_y": 200 }));
+        assert!(eroded_whole["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("eroded 0 columns"));
+
+        // dry_land_only + only_on conflict returns an error.
+        assert!(err(
+            &mut s,
+            "raise_lower",
+            json!({ "x": 0, "y": 0, "radius": 5, "amount": 5, "dry_land_only": true, "only_on": "grass" })
+        )
+        .contains("dry_land_only"));
+    }
+
+    #[test]
+    fn custom_brush_tools_and_list_brushes() {
+        let dir = std::env::temp_dir().join(format!(
+            "groundwork-mcp-custom-brush-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 2x2 horizontal gradient: left = 0 (black), right = 255 (white).
+        let brush_file = dir.join("east_ramp.png");
+        write_gray_png(&brush_file, 2, 2, &[0, 255, 0, 255]);
+
+        // Verify list_brushes_in_dir payload shape.
+        let listed = list_brushes_in_dir(Some(&dir));
+        let rows = listed["brushes"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "east_ramp");
+        assert_eq!(rows[0]["width"], 2);
+        assert_eq!(rows[0]["height"], 2);
+        assert!(rows[0]["path"].as_str().unwrap().ends_with("east_ramp.png"));
+
+        // Verify MCP tool `list_brushes` succeeds and returns a JSON array under "brushes".
+        let mut s = Server::default();
+        let res = ok(&mut s, "list_brushes", json!({}));
+        let parsed: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(parsed["brushes"].is_array());
+
+        ok(
+            &mut s,
+            "create_world",
+            json!({
+                "name": "CustomBrushWorld",
+                "width_tiles": 2,
+                "length_tiles": 2,
+                "seed": 1,
+                "hilliness": 0,
+                "base_height": 64,
+                "water_level": 0,
+            }),
+        );
+
+        // Unrotated (0°): East (+x) is white (1.0), West (-x) is black (0.0).
+        ok(
+            &mut s,
+            "raise_lower",
+            json!({
+                "x": 0,
+                "y": 0,
+                "radius": 10,
+                "brush": "custom",
+                "brush_path": brush_file,
+                "amount": 20,
+            }),
+        );
+        let west_h = column(&mut s, -10, 0)["height"].as_f64().unwrap();
+        let center_h = column(&mut s, 0, 0)["height"].as_f64().unwrap();
+        let east_h = column(&mut s, 10, 0)["height"].as_f64().unwrap();
+        assert!((west_h - 64.0).abs() < 0.01, "west={west_h}");
+        assert!((center_h - 74.0).abs() < 0.01, "center={center_h}");
+        assert!((east_h - 84.0).abs() < 0.01, "east={east_h}");
+
+        // Rotated +90° clockwise around (50, 0): bright edge moves to South (+y).
+        ok(
+            &mut s,
+            "raise_lower",
+            json!({
+                "x": 50,
+                "y": 0,
+                "radius": 10,
+                "brush": "custom",
+                "brush_path": brush_file,
+                "rotation": 90,
+                "amount": 20,
+            }),
+        );
+        let north_h = column(&mut s, 50, -10)["height"].as_f64().unwrap();
+        let south_h = column(&mut s, 50, 10)["height"].as_f64().unwrap();
+        assert!((north_h - 64.0).abs() < 0.01, "north={north_h}");
+        assert!((south_h - 84.0).abs() < 0.01, "south={south_h}");
+
+        // Custom brush combined with a BrushFilter in paint_terrain.
+        ok(
+            &mut s,
+            "paint_terrain",
+            json!({
+                "x": 0,
+                "y": 0,
+                "radius": 10,
+                "brush": "custom",
+                "brush_path": brush_file,
+                "terrain": "sand",
+                "above_y": 80,
+            }),
+        );
+        assert_eq!(column(&mut s, 10, 0)["terrain"], "SAND");
+        assert_eq!(column(&mut s, 0, 0)["terrain"], "GRASS");
+
+        // Reject missing/conflicting custom brush arguments.
+        assert!(err(
+            &mut s,
+            "raise_lower",
+            json!({ "x": 0, "y": 0, "radius": 5, "brush": "custom", "amount": 5 })
+        )
+        .contains("brush_name"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
