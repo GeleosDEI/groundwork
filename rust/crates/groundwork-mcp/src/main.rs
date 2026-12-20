@@ -17,7 +17,9 @@ Groundwork edits Minecraft maps as a height map plus painted terrain and layers,
 Minecraft Java Edition 1.21 save. Coordinates: x runs east, y runs south (Minecraft's z axis); heights are \
 Minecraft y levels. A world is made of 128×128-block tiles; only columns inside tiles can be edited. \
 Typical flow: create_world → sculpt (raise_lower, flatten, smooth) → erode for natural valleys → paint_terrain / paint_layer → flood for \
-lakes → render_preview to check → save_world → export_minecraft. Every edit can be reverted with undo.";
+lakes → render_preview to check → save_world → export_minecraft. To edit an existing Minecraft 1.21 save, \
+use import_minecraft (which marks man-made chunks ReadOnly by default), edit, then merge_minecraft to apply \
+changes non-destructively. Every edit can be reverted with undo.";
 
 fn main() {
     let stdin = io::stdin();
@@ -158,6 +160,8 @@ mod tests {
         assert!(
             names.contains(&"create_world")
                 && names.contains(&"export_minecraft")
+                && names.contains(&"import_minecraft")
+                && names.contains(&"merge_minecraft")
                 && names.contains(&"list_brushes")
         );
         let unknown = request(&mut server, 3, "resources/list", json!({}));

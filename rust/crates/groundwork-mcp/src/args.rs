@@ -352,6 +352,14 @@ mod tests {
             MaterialTarget::Layer("FloodWithLava")
         );
         assert_eq!(
+            parse_material_target("layer:ReadOnly").unwrap(),
+            MaterialTarget::Layer("ReadOnly")
+        );
+        assert_eq!(
+            parse_material_target("layer:readonly").unwrap(),
+            MaterialTarget::Layer("ReadOnly")
+        );
+        assert_eq!(
             parse_material_target("SAND").unwrap(),
             MaterialTarget::Terrain(Terrain::Sand)
         );

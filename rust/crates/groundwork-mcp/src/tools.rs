@@ -10,7 +10,9 @@ use groundwork_core::terrain::Fidelity;
 use groundwork_core::{
     biomes, layers, render, Dimension, DimensionKind, Extent, GameMode, Terrain, World,
 };
-use groundwork_export::{ExportOptions, McVersion, Outside};
+use groundwork_export::{
+    ExportOptions, ImportOptions, McVersion, MergeOptions, Outside, ReadOnlyMode,
+};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
@@ -19,7 +21,7 @@ use std::path::PathBuf;
 const MAX_UNDO: usize = 50;
 /// 80×80 tiles: a 10,240-block square world.
 const MAX_TILES: u64 = 6400;
-const NO_WORLD: &str = "no world is open; use create_world or open_world first";
+const NO_WORLD: &str = "no world is open; use create_world, open_world or import_minecraft first";
 
 #[derive(Default)]
 pub struct Server {
@@ -161,6 +163,8 @@ impl Server {
             "set_world_settings" => self.set_world_settings(a),
             "render_preview" => self.render_preview(a),
             "export_minecraft" => self.export(a),
+            "import_minecraft" => self.import_minecraft(a),
+            "merge_minecraft" => self.merge_minecraft(a),
             "import_height_map" => self.import_height_map(a),
             "export_height_map" => {
                 let path = PathBuf::from(a.req_str("path")?);
@@ -333,6 +337,7 @@ impl Server {
             "allow_cheats": world.allow_cheats,
             "map_features": world.map_features,
             "file": self.path.as_ref().map(|p| p.display().to_string()),
+            "imported_from": world.imported_from.as_ref().map(|p| p.display().to_string()),
             "unsaved_changes": self.dirty,
             "undo_steps": self.undo.len(),
             "dimensions": dims,
@@ -706,6 +711,100 @@ impl Server {
             "warnings": report.warnings,
         })))
     }
+
+    fn import_minecraft(&mut self, a: &Args) -> Result<Output, String> {
+        self.check_unsaved(a)?;
+        let path = PathBuf::from(a.req_str("path")?);
+        let read_only = match a.str("read_only")?.unwrap_or("man_made") {
+            "man_made" => ReadOnlyMode::ManMade,
+            "man_made_above_ground" => ReadOnlyMode::ManMadeAboveGround,
+            "all" => ReadOnlyMode::All,
+            "none" => ReadOnlyMode::None,
+            other => {
+                return Err(format!(
+                    "unknown read_only mode {other:?}; use man_made, man_made_above_ground, all or none"
+                ))
+            }
+        };
+        let options = ImportOptions {
+            read_only,
+            threads: optional_threads(a)?,
+        };
+        let (world, stats) = groundwork_export::import_minecraft(&path, &options)
+            .map_err(|e| format!("import failed: {e}"))?;
+        let world_name = world.name.clone();
+        let imported_from = world
+            .imported_from
+            .as_ref()
+            .map(|p| p.display().to_string());
+        self.world = Some(world);
+        self.path = None;
+        self.undo.clear();
+        self.dirty = false;
+        Ok(text(json!({
+            "chunks_imported": stats.chunks_imported,
+            "tiles_created": stats.tiles_created,
+            "read_only_chunks": stats.read_only_chunks,
+            "warnings": stats.warnings,
+            "world_name": world_name,
+            "imported_from": imported_from,
+        })))
+    }
+
+    fn merge_minecraft(&self, a: &Args) -> Result<Output, String> {
+        let world = self.world.as_ref().ok_or(NO_WORLD)?;
+        let path = match a.str("path")? {
+            Some(p) => PathBuf::from(p),
+            None => world.imported_from.clone().ok_or(
+                "this world was not imported from a Minecraft save; pass path to the target save directory",
+            )?,
+        };
+        let defaults = MergeOptions::default();
+        let surface_depth = a.i32("surface_depth")?.unwrap_or(defaults.surface_depth);
+        if !(1..=16).contains(&surface_depth) {
+            return Err("surface_depth must be between 1 and 16".into());
+        }
+        let version = match a.str("minecraft_version")? {
+            None => defaults.version,
+            Some(v) => McVersion::parse(v).ok_or_else(|| {
+                format!("unsupported Minecraft version {v:?}; use 1.21.11 or 1.21.1")
+            })?,
+        };
+        let options = MergeOptions {
+            replace_chunks: a.bool("replace_chunks")?.unwrap_or(defaults.replace_chunks),
+            merge_surface: a.bool("merge_surface")?.unwrap_or(defaults.merge_surface),
+            merge_underground: a
+                .bool("merge_underground")?
+                .unwrap_or(defaults.merge_underground),
+            merge_biomes: a.bool("merge_biomes")?.unwrap_or(defaults.merge_biomes),
+            clear_trees: a.bool("clear_trees")?.unwrap_or(defaults.clear_trees),
+            clear_man_made_above_ground: a
+                .bool("clear_man_made_above_ground")?
+                .unwrap_or(defaults.clear_man_made_above_ground),
+            surface_depth,
+            backup: a.bool("backup")?.unwrap_or(defaults.backup),
+            version,
+            threads: optional_threads(a)?,
+        };
+        let stats = groundwork_export::merge_minecraft(world, &path, &options)
+            .map_err(|e| format!("merge failed: {e}"))?;
+        Ok(text(json!({
+            "chunks_merged": stats.chunks_merged,
+            "chunks_replaced": stats.chunks_replaced,
+            "chunks_skipped_readonly": stats.chunks_skipped_readonly,
+            "chunks_added": stats.chunks_added,
+            "backup_dir": stats.backup_dir.as_ref().map(|p| p.display().to_string()),
+            "warnings": stats.warnings,
+        })))
+    }
+}
+
+fn optional_threads(a: &Args) -> Result<Option<usize>, String> {
+    match a.i32("threads")? {
+        None => Ok(None),
+        Some(n) if n >= 1 => Ok(Some(n as usize)),
+        Some(_) => Err("threads must be at least 1".into()),
+    }
 }
 
 fn positive(v: Option<i32>, default: u32, name: &str) -> Result<u32, String> {
@@ -886,10 +985,10 @@ pub fn definitions() -> Vec<Value> {
             &[], false),
         tool("paint_terrain", "Paint terrain", "Paint a terrain type (surface material). Partial falloff strength scatters the terrain.",
             brush_properties(), json!({ "terrain": { "type": "string", "description": "Terrain id or name, e.g. SAND, Bare Grass" } }), &["terrain"], false),
-        tool("paint_layer", "Paint layer", "Paint a layer: Frost, Void, FloodWithLava (value 1 to add, 0 to remove), Deciduous or Pine forest (value 0–15 sets tree density), Resources (ores; 8 is normal), Caverns (0–15 caves), or Biome (give biome).",
+        tool("paint_layer", "Paint layer", "Paint a layer: Frost, Void, FloodWithLava, ReadOnly (value 1 to add, 0 to remove; ReadOnly protects chunks during merge_minecraft), Deciduous or Pine forest (value 0–15 sets tree density), Resources (ores; 8 is normal), Caverns (0–15 caves), or Biome (give biome).",
             brush_properties(),
             json!({
-                "layer": { "type": "string", "enum": ["Frost", "Void", "FloodWithLava", "Biome", "Deciduous", "Pine", "Resources", "Caverns"] },
+                "layer": { "type": "string", "enum": ["Frost", "Void", "FloodWithLava", "Biome", "Deciduous", "Pine", "Resources", "Caverns", "ReadOnly"] },
                 "value": { "type": "integer", "minimum": 0, "description": "Layer value (default: on)" },
                 "biome": { "type": "string", "description": "For the Biome layer: a name from list_biomes (e.g. Cherry Grove), a minecraft id, or 'auto'" },
             }),
@@ -947,6 +1046,33 @@ pub fn definitions() -> Vec<Value> {
                 "threads": { "type": "integer", "minimum": 1, "description": "Worker threads (default: a quarter of the machine's threads, at most 6; more is faster but works the CPU harder)" },
             }),
             &["path"], false),
+        tool("import_minecraft", "Import from Minecraft",
+            "Import an existing Minecraft Java Edition 1.21 save directory (containing level.dat) into a Groundwork world, replacing the open world.",
+            none(),
+            json!({
+                "path": { "type": "string", "description": "Existing Minecraft save directory containing level.dat" },
+                "read_only": { "type": "string", "enum": ["man_made", "man_made_above_ground", "all", "none"], "description": "Which imported chunks to mark ReadOnly so merge_minecraft leaves them untouched (default: man_made)" },
+                "threads": { "type": "integer", "minimum": 1, "description": "Worker threads (default: balanced)" },
+                "discard_unsaved": discard["discard_unsaved"],
+            }),
+            &["path"], false),
+        tool("merge_minecraft", "Merge into Minecraft",
+            "Non-destructively merge edits from the open Groundwork world back into an existing Minecraft Java Edition 1.21 save, skipping chunks marked ReadOnly.",
+            none(),
+            json!({
+                "path": { "type": "string", "description": "Target Minecraft save directory (defaults to the world's imported_from path)" },
+                "replace_chunks": { "type": "boolean", "description": "Overwrite non-ReadOnly chunks completely instead of merging them (default false)" },
+                "merge_surface": { "type": "boolean", "description": "Apply surface terrain, water, frost, and trees (default true)" },
+                "merge_underground": { "type": "boolean", "description": "Overwrite underground blocks below the surface band (default false)" },
+                "merge_biomes": { "type": "boolean", "description": "Update chunk biomes from Groundwork (default true)" },
+                "clear_trees": { "type": "boolean", "description": "Remove existing above-ground trees and vegetation instead of shifting them (default false)" },
+                "clear_man_made_above_ground": { "type": "boolean", "description": "Remove existing above-ground man-made blocks and block entities instead of shifting them (default false)" },
+                "surface_depth": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Depth in blocks below the surface treated as the surface transition band (1–16, default 3)" },
+                "backup": { "type": "boolean", "description": "Back up level.dat and affected region files to a sibling directory before merging (default true)" },
+                "minecraft_version": { "type": "string", "enum": ["1.21.11", "1.21.1"], "description": "Target Minecraft save format (default 1.21.11)" },
+                "threads": { "type": "integer", "minimum": 1, "description": "Worker threads (default: balanced)" },
+            }),
+            &[], false),
         tool("import_height_map", "Import height map",
             "Set terrain heights from a greyscale PNG (8 or 16 bit; colour images use brightness). Black maps to low, white to high. Creates a new world from it when none is open (or new_world is true); otherwise it is applied to the open world, adding tiles where needed.",
             none(),
@@ -1460,5 +1586,242 @@ mod tests {
         .contains("brush_name"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_layer_awareness_and_painting() {
+        // Verify schema lists ReadOnly in paint_layer's layer enum.
+        let defs = definitions();
+        let paint_layer_def = defs
+            .iter()
+            .find(|t| t["name"] == "paint_layer")
+            .expect("paint_layer tool schema missing");
+        let layer_enum = paint_layer_def["inputSchema"]["properties"]["layer"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(layer_enum.iter().any(|v| v == "ReadOnly"));
+
+        let mut s = Server::default();
+
+        // list_layers includes ReadOnly with Bit bounds (0..=1).
+        let listed = ok(&mut s, "list_layers", json!({}));
+        let listed: Value =
+            serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        let ro_entry = listed["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == "ReadOnly")
+            .expect("ReadOnly missing from list_layers");
+        assert_eq!(ro_entry["max_value"], 1);
+        assert_eq!(ro_entry["default"], 0);
+
+        ok(
+            &mut s,
+            "create_world",
+            json!({
+                "name": "ReadOnlyTest",
+                "width_tiles": 1,
+                "length_tiles": 1,
+                "seed": 7,
+                "hilliness": 0,
+                "base_height": 64,
+                "water_level": 0,
+            }),
+        );
+
+        // Newly created world reports imported_from: null.
+        let info: Value = serde_json::from_str(
+            ok(&mut s, "world_info", json!({}))["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(info["imported_from"].is_null());
+
+        // Paint ReadOnly on a rectangle and inspect via get_column.
+        ok(
+            &mut s,
+            "paint_layer",
+            json!({ "x0": 0, "y0": 0, "x1": 15, "y1": 15, "layer": "ReadOnly" }),
+        );
+        assert_eq!(column(&mut s, 5, 5)["layers"]["ReadOnly"], 1);
+        assert_eq!(column(&mut s, 20, 20)["layers"]["ReadOnly"], 0);
+
+        // except_on: "layer:ReadOnly" skips protected columns.
+        ok(
+            &mut s,
+            "paint_terrain",
+            json!({
+                "x0": 0, "y0": 0, "x1": 25, "y1": 25,
+                "terrain": "sand",
+                "except_on": "layer:ReadOnly",
+            }),
+        );
+        assert_eq!(column(&mut s, 5, 5)["terrain"], "GRASS");
+        assert_eq!(column(&mut s, 20, 20)["terrain"], "SAND");
+
+        // only_on: "layer:ReadOnly" affects only protected columns.
+        ok(
+            &mut s,
+            "paint_terrain",
+            json!({
+                "x0": 0, "y0": 0, "x1": 25, "y1": 25,
+                "terrain": "rock",
+                "only_on": "layer:ReadOnly",
+            }),
+        );
+        assert_eq!(column(&mut s, 5, 5)["terrain"], "ROCK");
+        assert_eq!(column(&mut s, 20, 20)["terrain"], "SAND");
+
+        // Clear ReadOnly with value: 0.
+        ok(
+            &mut s,
+            "paint_layer",
+            json!({ "x0": 0, "y0": 0, "x1": 15, "y1": 15, "layer": "ReadOnly", "value": 0 }),
+        );
+        assert_eq!(column(&mut s, 5, 5)["layers"]["ReadOnly"], 0);
+    }
+
+    #[test]
+    fn import_and_merge_minecraft_workflow() {
+        let root = std::env::temp_dir().join(format!(
+            "groundwork-mcp-import-merge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let save_dir = root.join("test_save");
+
+        let mut s = Server::default();
+        ok(
+            &mut s,
+            "create_world",
+            json!({
+                "name": "MergeableWorld",
+                "width_tiles": 1,
+                "length_tiles": 1,
+                "seed": 42,
+                "hilliness": 0,
+                "base_height": 64,
+                "water_level": 0,
+            }),
+        );
+
+        // merge_minecraft on a non-imported world without path fails clearly.
+        assert!(err(&mut s, "merge_minecraft", json!({})).contains("path"));
+
+        // Export a minimal 1-tile (64-chunk) Minecraft save.
+        ok(
+            &mut s,
+            "export_minecraft",
+            json!({ "path": save_dir, "threads": 1 }),
+        );
+
+        // Dirty open world blocks import_minecraft unless discard_unsaved is true.
+        assert!(err(&mut s, "import_minecraft", json!({ "path": save_dir })).contains("unsaved"));
+
+        // Invalid read_only and threads arguments are rejected.
+        assert!(err(
+            &mut s,
+            "import_minecraft",
+            json!({ "path": save_dir, "read_only": "bogus", "discard_unsaved": true })
+        )
+        .contains("read_only"));
+        assert!(err(
+            &mut s,
+            "import_minecraft",
+            json!({ "path": save_dir, "threads": 0, "discard_unsaved": true })
+        )
+        .contains("threads"));
+
+        // Perform an edit first so we can verify import resets path/undo/dirty.
+        ok(
+            &mut s,
+            "raise_lower",
+            json!({ "x": 0, "y": 0, "radius": 4, "amount": 5 }),
+        );
+        assert!(!s.undo.is_empty());
+
+        let imported = ok(
+            &mut s,
+            "import_minecraft",
+            json!({
+                "path": save_dir,
+                "read_only": "none",
+                "threads": 1,
+                "discard_unsaved": true,
+            }),
+        );
+        let imported: Value =
+            serde_json::from_str(imported["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(imported["chunks_imported"], 64);
+        assert_eq!(imported["tiles_created"], 1);
+        assert_eq!(imported["read_only_chunks"], 0);
+        assert_eq!(imported["world_name"], "MergeableWorld");
+        assert_eq!(imported["imported_from"], save_dir.display().to_string());
+        assert!(imported["warnings"].is_array());
+        assert!(s.path.is_none());
+        assert!(s.undo.is_empty());
+        assert!(!s.dirty);
+
+        // world_info reports imported_from and clean save/undo state.
+        let info: Value = serde_json::from_str(
+            ok(&mut s, "world_info", json!({}))["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(info["imported_from"], save_dir.display().to_string());
+        assert!(info["file"].is_null());
+        assert_eq!(info["unsaved_changes"], false);
+        assert_eq!(info["undo_steps"], 0);
+
+        // Protect chunk (0, 0) with ReadOnly and modify terrain elsewhere.
+        ok(
+            &mut s,
+            "paint_layer",
+            json!({ "x0": 0, "y0": 0, "x1": 15, "y1": 15, "layer": "ReadOnly" }),
+        );
+        ok(
+            &mut s,
+            "raise_lower",
+            json!({ "x": 32, "y": 32, "radius": 6, "amount": 8 }),
+        );
+
+        // Invalid merge_minecraft options are rejected cleanly.
+        assert!(
+            err(&mut s, "merge_minecraft", json!({ "surface_depth": 0 })).contains("surface_depth")
+        );
+        assert!(
+            err(&mut s, "merge_minecraft", json!({ "surface_depth": 17 }))
+                .contains("surface_depth")
+        );
+        assert!(err(
+            &mut s,
+            "merge_minecraft",
+            json!({ "minecraft_version": "1.12.2" })
+        )
+        .contains("unsupported Minecraft version"));
+        assert!(err(&mut s, "merge_minecraft", json!({ "threads": 0 })).contains("threads"));
+
+        // Merge back using default path (world.imported_from) with backup enabled.
+        let merged = ok(
+            &mut s,
+            "merge_minecraft",
+            json!({ "backup": true, "threads": 1 }),
+        );
+        let merged: Value =
+            serde_json::from_str(merged["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(merged["chunks_skipped_readonly"], 1);
+        assert_eq!(merged["chunks_merged"], 63);
+        assert_eq!(merged["chunks_replaced"], 0);
+        assert_eq!(merged["chunks_added"], 0);
+        assert!(merged["warnings"].is_array());
+        let backup_dir = PathBuf::from(merged["backup_dir"].as_str().expect("expected backup_dir"));
+        assert!(backup_dir.is_dir());
+        assert!(backup_dir.join("level.dat").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
