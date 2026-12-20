@@ -12,6 +12,7 @@
 //! overlap, so the result does not depend on the thread count.
 
 use crate::dimension::{split, Dimension, Extent};
+use crate::filter::BrushFilter;
 use crate::noise::splitmix64;
 use crate::ops::{Falloff, Shape};
 use crate::tile::TILE_SIZE;
@@ -417,8 +418,25 @@ pub fn erode_shape(
     falloff: Falloff,
     opts: &ErosionOptions,
 ) -> usize {
+    erode_shape_filtered(dim, &shape, falloff, opts, &BrushFilter::default())
+}
+
+/// Erodes under a brush, restricting erosion and deposition to columns accepted
+/// by `filter`.
+pub fn erode_shape_filtered(
+    dim: &mut Dimension,
+    shape: &Shape,
+    falloff: Falloff,
+    opts: &ErosionOptions,
+    filter: &BrushFilter,
+) -> usize {
+    let empty = filter.is_empty();
     let mut cells = Vec::new();
-    shape.for_each(falloff, |x, y, s| cells.push((x, y, s)));
+    shape.for_each(falloff, |x, y, s| {
+        if empty || filter.matches(dim, x, y) {
+            cells.push((x, y, s));
+        }
+    });
     let Some(&(first_x, first_y, _)) = cells.first() else {
         return 0;
     };
@@ -562,7 +580,10 @@ mod tests {
         assert!(erode(&mut a, None, &opts(1, 11)) > 0);
         erode(&mut b, None, &opts(4, 11));
         erode(&mut c, None, &opts(1, 12));
-        assert!(heights(&a) == heights(&b), "thread count changed the result");
+        assert!(
+            heights(&a) == heights(&b),
+            "thread count changed the result"
+        );
         assert!(heights(&a) != heights(&c), "the seed made no difference");
     }
 
@@ -639,5 +660,80 @@ mod tests {
             d.tile_handle(2, 2).unwrap(),
             before.tile_handle(2, 2).unwrap()
         ));
+    }
+
+    #[test]
+    fn filtered_erosion_leaves_excluded_columns_untouched() {
+        let before = hills(2, 9);
+        let mut d = before.clone();
+        let shape = Shape::Circle {
+            x: 0,
+            y: 0,
+            radius: 50.0,
+        };
+        let filter = BrushFilter {
+            at_or_above: Some(75),
+            ..Default::default()
+        };
+        let opts = ErosionOptions {
+            droplets: 2.0,
+            seed: 42,
+            threads: None,
+        };
+        let changed = erode_shape_filtered(&mut d, &shape, Falloff::Smooth, &opts, &filter);
+        assert!(changed > 50, "only {changed} columns eroded");
+        let e = d.extent().unwrap();
+        for y in e.y0..=e.y1 {
+            for x in e.x0..=e.x1 {
+                if before.int_height_at(x, y).unwrap() < 75 {
+                    assert_eq!(
+                        d.height_at(x, y),
+                        before.height_at(x, y),
+                        "column below filter height changed at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn erosion_works_with_custom_shape() {
+        let before = hills(2, 13);
+        let mut d = before.clone();
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&[255, 255, 255, 255])
+                .unwrap();
+        }
+        let brush = std::sync::Arc::new(
+            crate::brush::CustomBrush::from_png_bytes("square", &png_bytes).unwrap(),
+        );
+        let shape = Shape::Custom {
+            x: 0,
+            y: 0,
+            radius: 30.0,
+            rotation_deg: 45.0,
+            brush,
+        };
+        let opts = ErosionOptions {
+            droplets: 2.0,
+            seed: 19,
+            threads: None,
+        };
+        assert!(erode_shape(&mut d, shape, Falloff::Constant, &opts) > 100);
+        // Far outside the rotated brush (max reach ~43), heights remain identical.
+        let e = d.extent().unwrap();
+        for y in e.y0..=e.y1 {
+            for x in e.x0..=e.x1 {
+                if x.abs() > 44 || y.abs() > 44 {
+                    assert_eq!(d.height_at(x, y), before.height_at(x, y), "{x},{y}");
+                }
+            }
+        }
     }
 }

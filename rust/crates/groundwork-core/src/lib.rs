@@ -9,8 +9,10 @@
 pub mod biomes;
 #[rustfmt::skip]
 mod biomes_table;
+pub mod brush;
 pub mod dimension;
 pub mod erosion;
+pub mod filter;
 pub mod generate;
 pub mod heightmap;
 pub mod io;
@@ -22,7 +24,9 @@ pub mod terrain;
 pub mod tile;
 pub mod world;
 
+pub use brush::{BrushError, CustomBrush};
 pub use dimension::{Dimension, DimensionKind, Extent};
+pub use filter::{BrushFilter, MaterialTarget};
 pub use terrain::Terrain;
 pub use tile::{Tile, TILE_SIZE, TILE_SIZE_BITS, TILE_SIZE_MASK};
 pub use world::{GameMode, World};

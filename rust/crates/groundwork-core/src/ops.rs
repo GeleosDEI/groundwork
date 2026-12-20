@@ -5,13 +5,16 @@
 //! Every operation takes a [`Shape`] and a [`Falloff`] and returns the number
 //! of columns it touched. Columns without a tile are skipped.
 
+use crate::brush::CustomBrush;
 use crate::dimension::Dimension;
+pub use crate::filter::{BrushFilter, MaterialTarget};
 use crate::layers::{self, DataSize, LayerDef};
 use crate::noise::hash01;
 use crate::terrain::Terrain;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
     Circle {
         x: i32,
@@ -37,6 +40,15 @@ pub enum Shape {
         y0: i32,
         x1: i32,
         y1: i32,
+    },
+    /// A custom greyscale bitmap brush; its pixel intensities define strength
+    /// directly rather than being attenuated again by `falloff`.
+    Custom {
+        x: i32,
+        y: i32,
+        radius: f32,
+        rotation_deg: f32,
+        brush: Arc<CustomBrush>,
     },
 }
 
@@ -79,8 +91,8 @@ impl Falloff {
 impl Shape {
     /// Visits each column with its brush strength (0..=1, never 0).
     pub fn for_each(&self, falloff: Falloff, mut f: impl FnMut(i32, i32, f32)) {
-        match *self {
-            Shape::Organic { x, y, radius, seed } => {
+        match self {
+            &Shape::Organic { x, y, radius, seed } => {
                 let r = radius.max(1.0);
                 let noise = crate::noise::PerlinNoise::new(seed);
                 // Features about half the radius across, scaled with the brush.
@@ -101,7 +113,7 @@ impl Shape {
                     }
                 }
             }
-            Shape::Circle { x, y, radius } => {
+            &Shape::Circle { x, y, radius } => {
                 let r = radius.max(0.0);
                 let ri = r.ceil() as i32;
                 for dy in -ri..=ri {
@@ -120,7 +132,7 @@ impl Shape {
                     }
                 }
             }
-            Shape::Square { x, y, radius } => {
+            &Shape::Square { x, y, radius } => {
                 let r = radius.max(0);
                 for dy in -r..=r {
                     for dx in -r..=r {
@@ -132,7 +144,7 @@ impl Shape {
                     }
                 }
             }
-            Shape::Rect { x0, y0, x1, y1 } => {
+            &Shape::Rect { x0, y0, x1, y1 } => {
                 let (x0, x1) = (x0.min(x1), x0.max(x1));
                 let (y0, y1) = (y0.min(y1), y0.max(y1));
                 let (cx, cy) = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
@@ -147,37 +159,100 @@ impl Shape {
                     }
                 }
             }
+            Shape::Custom {
+                x,
+                y,
+                radius,
+                rotation_deg,
+                brush,
+            } => {
+                let r = radius.max(0.0);
+                let reach = rotated_half_extent(r, *rotation_deg);
+                for dy in -reach..=reach {
+                    for dx in -reach..=reach {
+                        let s = brush.sample(dx as f32, dy as f32, r, *rotation_deg);
+                        if s > 0.0 {
+                            f(*x + dx, *y + dy, s);
+                        }
+                    }
+                }
+            }
         }
     }
 
     pub fn area(&self) -> u64 {
-        match *self {
-            Shape::Organic { radius, .. } => {
+        match self {
+            &Shape::Organic { radius, .. } => {
                 let d = 2 * (radius.max(1.0) * 1.45).ceil() as u64 + 1;
                 d * d
             }
-            Shape::Circle { radius, .. } => {
+            &Shape::Circle { radius, .. } => {
                 let d = 2 * radius.max(0.0).ceil() as u64 + 1;
                 d * d
             }
-            Shape::Square { radius, .. } => {
+            &Shape::Square { radius, .. } => {
                 let d = 2 * radius.max(0) as u64 + 1;
                 d * d
             }
-            Shape::Rect { x0, y0, x1, y1 } => {
+            &Shape::Rect { x0, y0, x1, y1 } => {
                 ((x1 - x0).unsigned_abs() as u64 + 1) * ((y1 - y0).unsigned_abs() as u64 + 1)
+            }
+            Shape::Custom {
+                radius,
+                rotation_deg,
+                ..
+            } => {
+                let reach = rotated_half_extent(radius.max(0.0), *rotation_deg) as u64;
+                let d = 2 * reach + 1;
+                d * d
             }
         }
     }
 }
 
+/// Tight axis-aligned half-extent of a `[-r, r]²` square rotated by `rotation_deg`.
+fn rotated_half_extent(radius: f32, rotation_deg: f32) -> i32 {
+    let (sin, cos) = rotation_deg.to_radians().sin_cos();
+    (radius * (cos.abs() + sin.abs())).ceil() as i32
+}
+
 /// Raises (positive `amount`) or lowers terrain by up to `amount` blocks.
 pub fn raise_lower(dim: &mut Dimension, shape: Shape, falloff: Falloff, amount: f32) -> usize {
+    raise_lower_filtered(dim, &shape, falloff, amount, &BrushFilter::default())
+}
+
+/// Raises or lowers terrain on columns accepted by `filter`.
+pub fn raise_lower_filtered(
+    dim: &mut Dimension,
+    shape: &Shape,
+    falloff: Falloff,
+    amount: f32,
+    filter: &BrushFilter,
+) -> usize {
+    if filter.uses_slope() {
+        // Snapshot matching columns before mutating heights so slope checks
+        // evaluate the pre-dab terrain consistently regardless of scan order.
+        let mut columns = Vec::new();
+        shape.for_each(falloff, |x, y, s| {
+            if filter.matches(dim, x, y) {
+                columns.push((x, y, s));
+            }
+        });
+        for &(x, y, s) in &columns {
+            if let Some(h) = dim.height_at(x, y) {
+                dim.set_height_at(x, y, h + amount * s);
+            }
+        }
+        return columns.len();
+    }
+    let empty = filter.is_empty();
     let mut n = 0;
     shape.for_each(falloff, |x, y, s| {
-        if let Some(h) = dim.height_at(x, y) {
-            dim.set_height_at(x, y, h + amount * s);
-            n += 1;
+        if empty || filter.matches(dim, x, y) {
+            if let Some(h) = dim.height_at(x, y) {
+                dim.set_height_at(x, y, h + amount * s);
+                n += 1;
+            }
         }
     });
     n
@@ -186,18 +261,46 @@ pub fn raise_lower(dim: &mut Dimension, shape: Shape, falloff: Falloff, amount: 
 /// Moves terrain towards `target` (default: the height at the shape's
 /// first column / centre). With [`Falloff::Constant`] the area becomes flat.
 pub fn flatten(dim: &mut Dimension, shape: Shape, falloff: Falloff, target: Option<f32>) -> usize {
+    flatten_filtered(dim, &shape, falloff, target, &BrushFilter::default())
+}
+
+/// Moves terrain towards `target` on columns accepted by `filter`.
+pub fn flatten_filtered(
+    dim: &mut Dimension,
+    shape: &Shape,
+    falloff: Falloff,
+    target: Option<f32>,
+    filter: &BrushFilter,
+) -> usize {
     let target = match target.or_else(|| {
-        let (x, y) = centre(&shape);
+        let (x, y) = centre(shape);
         dim.height_at(x, y)
     }) {
         Some(t) => t,
         None => return 0,
     };
+    if filter.uses_slope() {
+        let mut columns = Vec::new();
+        shape.for_each(falloff, |x, y, s| {
+            if filter.matches(dim, x, y) {
+                columns.push((x, y, s));
+            }
+        });
+        for &(x, y, s) in &columns {
+            if let Some(h) = dim.height_at(x, y) {
+                dim.set_height_at(x, y, h + (target - h) * s);
+            }
+        }
+        return columns.len();
+    }
+    let empty = filter.is_empty();
     let mut n = 0;
     shape.for_each(falloff, |x, y, s| {
-        if let Some(h) = dim.height_at(x, y) {
-            dim.set_height_at(x, y, h + (target - h) * s);
-            n += 1;
+        if empty || filter.matches(dim, x, y) {
+            if let Some(h) = dim.height_at(x, y) {
+                dim.set_height_at(x, y, h + (target - h) * s);
+                n += 1;
+            }
         }
     });
     n
@@ -205,9 +308,21 @@ pub fn flatten(dim: &mut Dimension, shape: Shape, falloff: Falloff, target: Opti
 
 /// Smooths terrain with repeated 3×3 box blurs blended by brush strength.
 pub fn smooth(dim: &mut Dimension, shape: Shape, falloff: Falloff, iterations: u32) -> usize {
+    smooth_filtered(dim, &shape, falloff, iterations, &BrushFilter::default())
+}
+
+/// Smooths terrain on columns accepted by `filter`.
+pub fn smooth_filtered(
+    dim: &mut Dimension,
+    shape: &Shape,
+    falloff: Falloff,
+    iterations: u32,
+    filter: &BrushFilter,
+) -> usize {
+    let empty = filter.is_empty();
     let mut columns = Vec::new();
     shape.for_each(falloff, |x, y, s| {
-        if dim.contains(x, y) {
+        if dim.contains(x, y) && (empty || filter.matches(dim, x, y)) {
             columns.push((x, y, s));
         }
     });
@@ -251,25 +366,13 @@ pub enum Mask {
     DryLand,
 }
 
-impl Mask {
-    fn allows(self, dim: &Dimension, x: i32, y: i32) -> bool {
-        match self {
-            Mask::All => true,
-            Mask::DryLand => match (dim.int_height_at(x, y), dim.water_level_at(x, y)) {
-                (Some(h), Some(w)) => w <= h,
-                _ => false,
-            },
-        }
-    }
-}
-
 pub fn paint_terrain(
     dim: &mut Dimension,
     shape: Shape,
     falloff: Falloff,
     terrain: Terrain,
 ) -> usize {
-    paint_terrain_masked(dim, shape, falloff, terrain, Mask::All)
+    paint_terrain_filtered(dim, &shape, falloff, terrain, &BrushFilter::default())
 }
 
 pub fn paint_terrain_masked(
@@ -279,10 +382,25 @@ pub fn paint_terrain_masked(
     terrain: Terrain,
     mask: Mask,
 ) -> usize {
+    paint_terrain_filtered(dim, &shape, falloff, terrain, &BrushFilter::from(mask))
+}
+
+/// Paints `terrain` onto columns inside `shape` that satisfy `filter`.
+pub fn paint_terrain_filtered(
+    dim: &mut Dimension,
+    shape: &Shape,
+    falloff: Falloff,
+    terrain: Terrain,
+    filter: &BrushFilter,
+) -> usize {
     let seed = dim.seed ^ 0x7465_7272;
+    let empty = filter.is_empty();
     let mut n = 0;
     shape.for_each(falloff, |x, y, s| {
-        if dither(seed, x, y, s) && mask.allows(dim, x, y) && dim.set_terrain_at(x, y, terrain) {
+        if dither(seed, x, y, s)
+            && (empty || filter.matches(dim, x, y))
+            && dim.set_terrain_at(x, y, terrain)
+        {
             n += 1;
         }
     });
@@ -298,7 +416,7 @@ pub fn paint_layer(
     layer: &LayerDef,
     value: u8,
 ) -> usize {
-    paint_layer_masked(dim, shape, falloff, layer, value, Mask::All)
+    paint_layer_filtered(dim, &shape, falloff, layer, value, &BrushFilter::default())
 }
 
 pub fn paint_layer_masked(
@@ -309,9 +427,22 @@ pub fn paint_layer_masked(
     value: u8,
     mask: Mask,
 ) -> usize {
+    paint_layer_filtered(dim, &shape, falloff, layer, value, &BrushFilter::from(mask))
+}
+
+/// Sets a layer value on columns inside `shape` that satisfy `filter`.
+pub fn paint_layer_filtered(
+    dim: &mut Dimension,
+    shape: &Shape,
+    falloff: Falloff,
+    layer: &LayerDef,
+    value: u8,
+    filter: &BrushFilter,
+) -> usize {
     let seed = dim.seed ^ 0x6c61_7965;
     let scaled = layer.size == DataSize::Nibble
         || (layer.size == DataSize::Byte && layer.id != layers::BIOME.id);
+    let empty = filter.is_empty();
     let mut n = 0;
     shape.for_each(falloff, |x, y, s| {
         let applied = if scaled {
@@ -321,7 +452,7 @@ pub fn paint_layer_masked(
         } else {
             None
         };
-        if let Some(v) = applied.filter(|_| mask.allows(dim, x, y)) {
+        if let Some(v) = applied.filter(|_| empty || filter.matches(dim, x, y)) {
             if dim.set_layer_value_at(layer, x, y, v) {
                 n += 1;
             }
@@ -332,9 +463,21 @@ pub fn paint_layer_masked(
 
 /// Sets the water level of every column in the shape, regardless of terrain.
 pub fn set_water_level(dim: &mut Dimension, shape: Shape, level: i32, lava: bool) -> usize {
+    set_water_level_filtered(dim, &shape, level, lava, &BrushFilter::default())
+}
+
+/// Sets the water level on columns inside `shape` that satisfy `filter`.
+pub fn set_water_level_filtered(
+    dim: &mut Dimension,
+    shape: &Shape,
+    level: i32,
+    lava: bool,
+    filter: &BrushFilter,
+) -> usize {
+    let empty = filter.is_empty();
     let mut n = 0;
     shape.for_each(Falloff::Constant, |x, y, _| {
-        if dim.set_water_level_at(x, y, level) {
+        if (empty || filter.matches(dim, x, y)) && dim.set_water_level_at(x, y, level) {
             dim.set_layer_value_at(layers::FLOOD_WITH_LAVA, x, y, lava as u8);
             n += 1;
         }
@@ -400,11 +543,12 @@ pub fn flood(
 }
 
 fn centre(shape: &Shape) -> (i32, i32) {
-    match *shape {
-        Shape::Circle { x, y, .. } | Shape::Square { x, y, .. } | Shape::Organic { x, y, .. } => {
-            (x, y)
-        }
-        Shape::Rect { x0, y0, x1, y1 } => ((x0 + x1) / 2, (y0 + y1) / 2),
+    match shape {
+        &Shape::Circle { x, y, .. }
+        | &Shape::Square { x, y, .. }
+        | &Shape::Organic { x, y, .. }
+        | &Shape::Custom { x, y, .. } => (x, y),
+        &Shape::Rect { x0, y0, x1, y1 } => ((x0 + x1) / 2, (y0 + y1) / 2),
     }
 }
 
@@ -592,5 +736,170 @@ mod tests {
             2,
         );
         assert_eq!(d.layer_value_at(layers::BIOME, 3, 3), Some(2));
+    }
+
+    fn custom_brush_from_gray(w: u32, h: u32, pixels: &[u8]) -> Arc<CustomBrush> {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, w, h);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(pixels)
+                .unwrap();
+        }
+        Arc::new(CustomBrush::from_png_bytes("test", &png_bytes).unwrap())
+    }
+
+    #[test]
+    fn filtered_raise_flatten_smooth_water_and_paint() {
+        let mut d = flat(60.0);
+        // Build a stepped ramp across x in -20..=20: flat 50 on west, 45° ramp in middle, flat 80 on east.
+        for y in -20..=20 {
+            for x in -20..=20 {
+                let h = if x < -10 {
+                    50.0
+                } else if x <= 10 {
+                    60.0 + (x + 10) as f32
+                } else {
+                    80.0
+                };
+                d.set_height_at(x, y, h);
+            }
+        }
+        // Mark y < 0 as Sand, y >= 0 as Grass.
+        paint_terrain(
+            &mut d,
+            Shape::Rect {
+                x0: -20,
+                y0: -20,
+                x1: 20,
+                y1: -1,
+            },
+            Falloff::Constant,
+            Terrain::Sand,
+        );
+        let all = Shape::Rect {
+            x0: -20,
+            y0: -20,
+            x1: 20,
+            y1: 20,
+        };
+
+        // Raise only steep (>= 40°) Grass columns at or above y=65.
+        let steep_grass = BrushFilter {
+            at_or_above: Some(65),
+            above_slope_deg: Some(40.0),
+            only_on: Some(MaterialTarget::Terrain(Terrain::Grass)),
+            ..Default::default()
+        };
+        let raised = raise_lower_filtered(&mut d, &all, Falloff::Constant, 5.0, &steep_grass);
+        assert!(raised > 0);
+        // x=0, y=5 was height 70 on 45° ramp with Grass -> raised to 75.
+        assert_eq!(d.height_at(0, 5), Some(75.0));
+        // x=0, y=-5 was Sand -> untouched (still 70).
+        assert_eq!(d.height_at(0, -5), Some(70.0));
+        // x=-15, y=5 was flat 50 -> untouched.
+        assert_eq!(d.height_at(-15, 5), Some(50.0));
+        // x=15, y=5 was flat 80 -> untouched (slope 0° < 40°).
+        assert_eq!(d.height_at(15, 5), Some(80.0));
+
+        // Flatten only at_or_below 55 to height 45.
+        let low_only = BrushFilter {
+            at_or_below: Some(55),
+            ..Default::default()
+        };
+        assert!(flatten_filtered(&mut d, &all, Falloff::Constant, Some(45.0), &low_only) > 0);
+        assert_eq!(d.height_at(-15, 5), Some(45.0));
+        assert_eq!(d.height_at(15, 5), Some(80.0));
+
+        // Smooth only Sand columns.
+        let before_grass = d.height_at(0, 5).unwrap();
+        let sand_only = BrushFilter {
+            only_on: Some(MaterialTarget::Terrain(Terrain::Sand)),
+            ..Default::default()
+        };
+        assert!(smooth_filtered(&mut d, &all, Falloff::Constant, 2, &sand_only) > 0);
+        assert_eq!(d.height_at(0, 5), Some(before_grass));
+
+        // Set water level to 60 only where height <= 50.
+        let basin_filter = BrushFilter {
+            at_or_below: Some(50),
+            ..Default::default()
+        };
+        assert!(set_water_level_filtered(&mut d, &all, 60, false, &basin_filter) > 0);
+        assert_eq!(d.water_level_at(-15, 5), Some(60));
+        assert_eq!(d.water_level_at(15, 5), Some(-64));
+
+        // Paint layer Frost only on DryLand except Sand.
+        let frost_filter = BrushFilter {
+            only_on: Some(MaterialTarget::DryLand),
+            except_on: Some(MaterialTarget::Terrain(Terrain::Sand)),
+            ..Default::default()
+        };
+        assert!(
+            paint_layer_filtered(
+                &mut d,
+                &all,
+                Falloff::Constant,
+                layers::FROST,
+                1,
+                &frost_filter
+            ) > 0
+        );
+        assert_eq!(d.layer_value_at(layers::FROST, 15, 5), Some(1));
+        assert_eq!(d.layer_value_at(layers::FROST, -15, 5), Some(0)); // underwater
+        assert_eq!(d.layer_value_at(layers::FROST, 15, -5), Some(0)); // sand
+
+        // Paint terrain Stone only where Frost layer is present.
+        let on_frost = BrushFilter {
+            only_on: Some(MaterialTarget::Layer("Frost")),
+            ..Default::default()
+        };
+        assert!(
+            paint_terrain_filtered(&mut d, &all, Falloff::Constant, Terrain::Rock, &on_frost) > 0
+        );
+        assert_eq!(d.terrain_at(15, 5), Some(Terrain::Rock));
+        assert_eq!(d.terrain_at(15, -5), Some(Terrain::Sand));
+    }
+
+    #[test]
+    fn custom_shape_respects_bitmap_and_rotation_bounds() {
+        let mut d = flat(60.0);
+        // Solid white 2×2 square brush.
+        let solid = custom_brush_from_gray(2, 2, &[255, 255, 255, 255]);
+        // Rotated 45° with radius 10: corners reach ~14 blocks along the axes.
+        let shape = Shape::Custom {
+            x: 0,
+            y: 0,
+            radius: 10.0,
+            rotation_deg: 45.0,
+            brush: solid,
+        };
+        let n = raise_lower(&mut d, shape.clone(), Falloff::Smooth, 10.0);
+        assert!(n > 350);
+        assert_eq!(d.height_at(0, 0), Some(70.0));
+        // Point at (14, 0) lies inside the 45°-rotated square (14 < 10*sqrt(2) ≈ 14.14).
+        assert_eq!(d.height_at(14, 0), Some(70.0));
+        // Point at (15, 0) lies outside.
+        assert_eq!(d.height_at(15, 0), Some(60.0));
+        // Point at (10, 10) lies outside the rotated square (distance 14.14 along diagonal -> rx=1.414).
+        assert_eq!(d.height_at(10, 10), Some(60.0));
+
+        // Left-black / right-white brush rotated 90° clockwise paints South half only.
+        let mut d2 = flat(60.0);
+        let half = custom_brush_from_gray(2, 2, &[0, 255, 0, 255]);
+        let rotated = Shape::Custom {
+            x: 0,
+            y: 0,
+            radius: 10.0,
+            rotation_deg: 90.0,
+            brush: half,
+        };
+        raise_lower(&mut d2, rotated, Falloff::Constant, 10.0);
+        assert!((d2.height_at(0, 10).unwrap() - 70.0).abs() < 0.1);
+        assert_eq!(d2.height_at(0, -10), Some(60.0));
+        assert!((d2.height_at(0, 0).unwrap() - 65.0).abs() < 0.1);
     }
 }
