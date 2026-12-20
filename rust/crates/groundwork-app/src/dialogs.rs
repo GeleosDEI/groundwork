@@ -12,13 +12,15 @@ use groundwork_core::{
     EdgeShape, GroundCoverLayer, MaterialMode, MaterialRow, MixedMaterial, PlantEntry,
     PlantSpecies, PlantsLayer, Terrain,
 };
-use groundwork_export::{McVersion, Outside};
+use groundwork_export::{ImportOptions, McVersion, MergeOptions, Outside, ReadOnlyMode};
 use std::path::{Path, PathBuf};
 
 pub enum Dialog {
     NewWorld(NewWorldForm),
     World,
     Export(ExportForm),
+    ImportMinecraft(ImportMcForm),
+    MergeMinecraft(MergeMcForm),
     ImportHeightMap(HeightMapForm),
     Confirm(PendingAction),
     CustomTerrain(CustomTerrainForm),
@@ -31,6 +33,7 @@ pub enum Dialog {
 pub enum PendingAction {
     New,
     Open,
+    ImportMinecraft,
     ImportHeightMap(Box<HeightMapForm>),
     Quit,
 }
@@ -603,6 +606,52 @@ fn default_export_base_dir() -> PathBuf {
     PathBuf::new()
 }
 
+/// Returns the best existing directory to seed a folder picker: the user's
+/// current path (or its parent) if it exists, otherwise the platform Minecraft
+/// saves directory.
+fn browse_dir_hint(path: &str) -> Option<PathBuf> {
+    existing_dir_hint(path).or_else(|| {
+        let base = default_export_base_dir();
+        base.is_dir().then_some(base)
+    })
+}
+
+/// Shared Minecraft Java Edition version selector used by Export and Merge dialogs.
+fn show_version_selector(ui: &mut egui::Ui, version: &mut McVersion) {
+    ui.label("Minecraft version");
+    ui.horizontal(|ui| {
+        ui.selectable_value(version, McVersion::V1_21_11, "1.21.11");
+        ui.selectable_value(version, McVersion::V1_21_1, "1.21.1 – 1.21.10");
+    });
+}
+
+/// Shared worker thread count selector used by Export, Import, and Merge dialogs.
+fn show_cpu_selector(ui: &mut egui::Ui, cpu: &mut CpuUse) {
+    ui.label("Processor use");
+    ui.horizontal(|ui| {
+        for (option, label) in [
+            (CpuUse::Gentle, "Gentle"),
+            (CpuUse::Balanced, "Balanced"),
+            (CpuUse::Full, "Full"),
+        ] {
+            ui.selectable_value(
+                cpu,
+                option,
+                format!("{label} ({} threads)", option.threads()),
+            );
+        }
+    });
+    if *cpu == CpuUse::Full {
+        ui.label(
+            RichText::new(
+                "Full speed keeps every core at 100% for minutes. On an unstable CPU that can crash the PC.",
+            )
+            .small()
+            .color(theme::DANGER),
+        );
+    }
+}
+
 impl ExportForm {
     pub fn new(world_name: &str) -> Self {
         let safe = sanitize_filename(world_name);
@@ -632,7 +681,7 @@ impl ExportForm {
                 if ui.button("Browse…").clicked() {
                     let mut picker =
                         rfd::FileDialog::new().set_title("Choose an empty folder for the world");
-                    if let Some(dir) = existing_dir_hint(&self.path) {
+                    if let Some(dir) = browse_dir_hint(&self.path) {
                         picker = picker.set_directory(dir);
                     }
                     if let Some(dir) = picker.pick_folder() {
@@ -641,11 +690,7 @@ impl ExportForm {
                 }
             });
             ui.add_space(4.0);
-            ui.label("Minecraft version");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.version, McVersion::V1_21_11, "1.21.11");
-                ui.selectable_value(&mut self.version, McVersion::V1_21_1, "1.21.1 – 1.21.10");
-            });
+            show_version_selector(ui, &mut self.version);
             ui.label("Beyond the painted area");
             ui.horizontal(|ui| {
                 for (outside, icon, label) in [
@@ -660,27 +705,7 @@ impl ExportForm {
                     }
                 }
             });
-            ui.label("Processor use");
-            ui.horizontal(|ui| {
-                for (cpu, label) in [
-                    (CpuUse::Gentle, "Gentle"),
-                    (CpuUse::Balanced, "Balanced"),
-                    (CpuUse::Full, "Full"),
-                ] {
-                    ui.selectable_value(
-                        &mut self.cpu,
-                        cpu,
-                        format!("{label} ({} threads)", cpu.threads()),
-                    );
-                }
-            });
-            if self.cpu == CpuUse::Full {
-                ui.label(
-                    RichText::new("Full speed keeps every core at 100% for minutes. On an unstable CPU that can crash the PC.")
-                        .small()
-                        .color(theme::DANGER),
-                );
-            }
+            show_cpu_selector(ui, &mut self.cpu);
             ui.checkbox(
                 &mut self.overwrite,
                 "Replace a world that's already in this folder",
@@ -707,6 +732,249 @@ impl ExportForm {
     }
 }
 
+// ------------------------------------------------------ import minecraft --
+
+/// Form state for importing an existing Minecraft Java Edition 1.21 save.
+#[derive(Debug, Clone)]
+pub struct ImportMcForm {
+    pub path: String,
+    pub read_only: ReadOnlyMode,
+    pub cpu: CpuUse,
+}
+
+impl Default for ImportMcForm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImportMcForm {
+    pub fn new() -> Self {
+        ImportMcForm {
+            path: String::new(),
+            read_only: ReadOnlyMode::ManMade,
+            cpu: CpuUse::Balanced,
+        }
+    }
+
+    /// Converts form state into [`ImportOptions`] for `groundwork_export`.
+    pub fn to_options(&self) -> ImportOptions {
+        ImportOptions {
+            read_only: self.read_only,
+            threads: Some(self.cpu.threads()),
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let mut outcome = Outcome::Open;
+        modal(ctx, "Import Minecraft map", 480.0, |ui| {
+            ui.label(
+                RichText::new(
+                    "Loads terrain, water, and biomes from a Minecraft Java Edition 1.21 save.",
+                )
+                .color(theme::MUTED),
+            );
+            ui.add_space(6.0);
+            ui.label("Save folder");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.path)
+                        .hint_text("Minecraft save folder (containing level.dat)")
+                        .desired_width(ui.available_width() - 90.0),
+                );
+                if ui.button("Browse…").clicked() {
+                    let mut picker =
+                        rfd::FileDialog::new().set_title("Choose a Minecraft save folder");
+                    if let Some(dir) = browse_dir_hint(&self.path) {
+                        picker = picker.set_directory(dir);
+                    }
+                    if let Some(dir) = picker.pick_folder() {
+                        self.path = dir.display().to_string();
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label("Protect chunks with Read-Only layer");
+            for (mode, label) in [
+                (ReadOnlyMode::ManMade, "Man-made chunks (recommended)"),
+                (ReadOnlyMode::ManMadeAboveGround, "Man-made above ground"),
+                (ReadOnlyMode::All, "All chunks"),
+                (ReadOnlyMode::None, "None"),
+            ] {
+                ui.radio_value(&mut self.read_only, mode, label);
+            }
+            ui.add_space(4.0);
+            show_cpu_selector(ui, &mut self.cpu);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let ready = !self.path.trim().is_empty();
+                if ui
+                    .add_enabled_ui(ready, |ui| theme::primary_button(ui, "Import"))
+                    .inner
+                    .clicked()
+                {
+                    outcome = Outcome::Accept(());
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Cancel;
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            outcome = Outcome::Cancel;
+        }
+        outcome
+    }
+}
+
+// ------------------------------------------------------- merge minecraft --
+
+/// Form state for non-destructively merging edits into an existing Minecraft save.
+#[derive(Debug, Clone)]
+pub struct MergeMcForm {
+    pub path: String,
+    pub backup: bool,
+    pub replace_chunks: bool,
+    pub merge_surface: bool,
+    pub merge_underground: bool,
+    pub merge_biomes: bool,
+    pub clear_trees: bool,
+    pub clear_man_made_above_ground: bool,
+    pub surface_depth: i32,
+    pub version: McVersion,
+    pub cpu: CpuUse,
+}
+
+impl MergeMcForm {
+    pub fn new(imported_from: Option<&Path>) -> Self {
+        let path = match imported_from {
+            Some(p) => p.display().to_string(),
+            None => default_export_base_dir().display().to_string(),
+        };
+        let defaults = MergeOptions::default();
+        MergeMcForm {
+            path,
+            backup: defaults.backup,
+            replace_chunks: defaults.replace_chunks,
+            merge_surface: defaults.merge_surface,
+            merge_underground: defaults.merge_underground,
+            merge_biomes: defaults.merge_biomes,
+            clear_trees: defaults.clear_trees,
+            clear_man_made_above_ground: defaults.clear_man_made_above_ground,
+            surface_depth: defaults.surface_depth.clamp(1, 16),
+            version: defaults.version,
+            cpu: CpuUse::Balanced,
+        }
+    }
+
+    /// Converts form state into [`MergeOptions`] for `groundwork_export`.
+    pub fn to_options(&self) -> MergeOptions {
+        MergeOptions {
+            replace_chunks: self.replace_chunks,
+            merge_surface: self.merge_surface,
+            merge_underground: self.merge_underground,
+            merge_biomes: self.merge_biomes,
+            clear_trees: self.clear_trees,
+            clear_man_made_above_ground: self.clear_man_made_above_ground,
+            surface_depth: self.surface_depth.clamp(1, 16),
+            backup: self.backup,
+            version: self.version,
+            threads: Some(self.cpu.threads()),
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let mut outcome = Outcome::Open;
+        modal(ctx, "Merge with Minecraft map", 480.0, |ui| {
+            ui.label(
+                RichText::new(
+                    "Merges edits into an existing Minecraft save while skipping Read-Only chunks.",
+                )
+                .color(theme::MUTED),
+            );
+            ui.add_space(6.0);
+            ui.label("Target save folder");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.path)
+                        .hint_text("Existing Minecraft save folder (containing level.dat)")
+                        .desired_width(ui.available_width() - 90.0),
+                );
+                if ui.button("Browse…").clicked() {
+                    let mut picker =
+                        rfd::FileDialog::new().set_title("Choose target Minecraft save folder");
+                    if let Some(dir) = browse_dir_hint(&self.path) {
+                        picker = picker.set_directory(dir);
+                    }
+                    if let Some(dir) = picker.pick_folder() {
+                        self.path = dir.display().to_string();
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.backup, "Create backup before merging");
+            ui.label(
+                RichText::new(
+                    "Copies level.dat and affected region files to a timestamped sibling backup folder automatically.",
+                )
+                .small()
+                .color(theme::MUTED),
+            );
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.replace_chunks,
+                "Replace painted chunks completely",
+            );
+            if !self.replace_chunks {
+                egui::Frame::none()
+                    .fill(theme::BG)
+                    .rounding(egui::Rounding::same(8.0))
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.checkbox(&mut self.merge_surface, "Merge surface terrain & water");
+                        ui.checkbox(&mut self.merge_underground, "Merge underground");
+                        ui.checkbox(&mut self.merge_biomes, "Merge biomes");
+                        ui.checkbox(&mut self.clear_trees, "Clear existing trees & vegetation");
+                        ui.checkbox(
+                            &mut self.clear_man_made_above_ground,
+                            "Clear man-made blocks above ground",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Surface depth");
+                            ui.add(
+                                egui::Slider::new(&mut self.surface_depth, 1..=16)
+                                    .suffix(" blocks"),
+                            );
+                        });
+                    });
+            }
+            ui.add_space(4.0);
+            show_version_selector(ui, &mut self.version);
+            show_cpu_selector(ui, &mut self.cpu);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let ready = !self.path.trim().is_empty();
+                if ui
+                    .add_enabled_ui(ready, |ui| theme::primary_button(ui, "Merge"))
+                    .inner
+                    .clicked()
+                {
+                    outcome = Outcome::Accept(());
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Cancel;
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            outcome = Outcome::Cancel;
+        }
+        outcome
+    }
+}
+
 // -------------------------------------------------------------- confirm --
 
 pub fn confirm_discard(ctx: &egui::Context, action: &PendingAction) -> Outcome<bool> {
@@ -714,6 +982,7 @@ pub fn confirm_discard(ctx: &egui::Context, action: &PendingAction) -> Outcome<b
     let verb = match action {
         PendingAction::New => "start a new world",
         PendingAction::Open => "open another world",
+        PendingAction::ImportMinecraft => "import a Minecraft world",
         PendingAction::ImportHeightMap(_) => "import a height map as a new world",
         PendingAction::Quit => "quit",
     };
@@ -1942,6 +2211,81 @@ mod tests {
             generate_custom_layer_id("Ancient Ruins", &existing),
             "ancient_ruins_3"
         );
+    }
+
+    #[test]
+    fn import_mc_form_defaults_and_option_conversion() {
+        let mut form = ImportMcForm::new();
+        assert!(form.path.is_empty());
+        assert_eq!(form.read_only, ReadOnlyMode::ManMade);
+        assert_eq!(form.cpu, CpuUse::Balanced);
+
+        let default_opts = form.to_options();
+        assert_eq!(default_opts.read_only, ReadOnlyMode::ManMade);
+        assert_eq!(default_opts.threads, Some(CpuUse::Balanced.threads()));
+
+        form.read_only = ReadOnlyMode::ManMadeAboveGround;
+        form.cpu = CpuUse::Gentle;
+        let opts = form.to_options();
+        assert_eq!(opts.read_only, ReadOnlyMode::ManMadeAboveGround);
+        assert_eq!(opts.threads, Some(2));
+
+        form.read_only = ReadOnlyMode::All;
+        form.cpu = CpuUse::Full;
+        let full_opts = form.to_options();
+        assert_eq!(full_opts.read_only, ReadOnlyMode::All);
+        assert_eq!(full_opts.threads, Some(CpuUse::Full.threads()));
+    }
+
+    #[test]
+    fn merge_mc_form_seeds_path_and_converts_options() {
+        let source = Path::new("/saves/MySurvivalWorld");
+        let mut form = MergeMcForm::new(Some(source));
+        assert_eq!(form.path, source.display().to_string());
+        assert!(form.backup);
+        assert!(!form.replace_chunks);
+        assert!(form.merge_surface);
+        assert!(!form.merge_underground);
+        assert!(form.merge_biomes);
+        assert!(!form.clear_trees);
+        assert!(!form.clear_man_made_above_ground);
+        assert_eq!(form.surface_depth, 3);
+        assert_eq!(form.version, McVersion::default());
+        assert_eq!(form.cpu, CpuUse::Balanced);
+
+        // Without imported_from, falls back to the platform saves directory helper.
+        let fallback = MergeMcForm::new(None);
+        assert_eq!(
+            fallback.path,
+            default_export_base_dir().display().to_string()
+        );
+
+        // Custom settings convert faithfully and clamp surface_depth into 1..=16.
+        form.backup = false;
+        form.replace_chunks = true;
+        form.merge_surface = false;
+        form.merge_underground = true;
+        form.merge_biomes = false;
+        form.clear_trees = true;
+        form.clear_man_made_above_ground = true;
+        form.surface_depth = 99;
+        form.version = McVersion::V1_21_1;
+        form.cpu = CpuUse::Gentle;
+
+        let opts = form.to_options();
+        assert!(!opts.backup);
+        assert!(opts.replace_chunks);
+        assert!(!opts.merge_surface);
+        assert!(opts.merge_underground);
+        assert!(!opts.merge_biomes);
+        assert!(opts.clear_trees);
+        assert!(opts.clear_man_made_above_ground);
+        assert_eq!(opts.surface_depth, 16);
+        assert_eq!(opts.version, McVersion::V1_21_1);
+        assert_eq!(opts.threads, Some(2));
+
+        form.surface_depth = 0;
+        assert_eq!(form.to_options().surface_depth, 1);
     }
 
     #[test]

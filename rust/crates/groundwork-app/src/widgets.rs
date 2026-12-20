@@ -484,7 +484,7 @@ pub fn segmented_icons<T: PartialEq + Copy>(
 }
 
 /// Built-in paintable layers exposed in the brush filter material picker.
-const FILTER_LAYERS: [(&str, &str, Icon, Color32); 6] = [
+const FILTER_LAYERS: [(&str, &str, Icon, Color32); 7] = [
     (
         layers::FROST.id,
         "Frost",
@@ -515,6 +515,12 @@ const FILTER_LAYERS: [(&str, &str, Icon, Color32); 6] = [
         "Caverns",
         Icon::Caverns,
         Color32::from_rgb(0xe8, 0x20, 0x76),
+    ),
+    (
+        layers::READ_ONLY.id,
+        "Read-Only",
+        Icon::Lock,
+        Color32::from_rgb(0xc8, 0x1e, 0x1e),
     ),
 ];
 
@@ -739,6 +745,8 @@ pub fn material_target_picker(
                         .filter(|(id, name, _, _)| {
                             let alias = if *id == layers::RESOURCES.id {
                                 "ores"
+                            } else if *id == layers::READ_ONLY.id {
+                                "readonly lock protected"
                             } else {
                                 ""
                             };
@@ -925,5 +933,12 @@ mod tests {
             material_target_label(MaterialTarget::DryLand, &custom),
             "Dry land"
         );
+        assert_eq!(
+            material_target_label(MaterialTarget::Layer(layers::READ_ONLY.id), &custom),
+            "Read-Only"
+        );
+        assert!(FILTER_LAYERS
+            .iter()
+            .any(|(id, _, icon, _)| *id == layers::READ_ONLY.id && *icon == Icon::Lock));
     }
 }

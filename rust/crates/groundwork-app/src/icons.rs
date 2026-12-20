@@ -27,8 +27,10 @@ pub enum Icon {
     // Top bar & actions
     New,
     Open,
+    Import,
     Save,
     World,
+    Merge,
     Export,
     Undo,
     Redo,
@@ -45,6 +47,7 @@ pub enum Icon {
     Pine,
     Ores,
     Caverns,
+    Lock,
     Biome,
     // View, search & status
     FitView,
@@ -213,6 +216,32 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 ],
                 thin,
             ));
+        }
+
+        Icon::Import => {
+            // Downward arrow into an open tray.
+            painter.line_segment([p(0.50, 0.14), p(0.50, 0.64)], stroke);
+            painter.add(Shape::line(
+                vec![p(0.30, 0.44), p(0.50, 0.66), p(0.70, 0.44)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![p(0.16, 0.62), p(0.16, 0.84), p(0.84, 0.84), p(0.84, 0.62)],
+                thin,
+            ));
+        }
+
+        Icon::Merge => {
+            // Two branches converging into one trunk.
+            let node_r = (s * 0.10).max(1.4);
+            painter.line_segment([p(0.28, 0.24), p(0.28, 0.76)], stroke);
+            painter.add(Shape::line(
+                vec![p(0.72, 0.28), p(0.72, 0.48), p(0.54, 0.62), p(0.28, 0.68)],
+                thin,
+            ));
+            painter.circle_filled(p(0.28, 0.22), node_r, color);
+            painter.circle_filled(p(0.72, 0.26), node_r, color);
+            painter.circle_filled(p(0.28, 0.78), node_r, color);
         }
 
         Icon::Save => {
@@ -451,6 +480,37 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 p(0.66, 0.84),
             ];
             painter.add(Shape::convex_polygon(arch, theme::BG, Stroke::NONE));
+        }
+
+        Icon::Lock => {
+            // Padlock: U-shaped shackle over a rounded body with a keyhole cutout.
+            let shackle_c = p(0.50, 0.32);
+            let shackle_r = s * 0.18;
+            let mut shackle = Vec::with_capacity(11);
+            shackle.push(pos2(
+                shackle_c.x - shackle_r,
+                rect.top() + 0.48 * rect.height(),
+            ));
+            for i in 0..=8 {
+                let a = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::PI;
+                shackle.push(pos2(
+                    shackle_c.x + shackle_r * a.cos(),
+                    shackle_c.y + shackle_r * a.sin(),
+                ));
+            }
+            shackle.push(pos2(
+                shackle_c.x + shackle_r,
+                rect.top() + 0.48 * rect.height(),
+            ));
+            painter.add(Shape::line(shackle, stroke));
+
+            let body = Rect::from_min_max(p(0.18, 0.46), p(0.82, 0.88));
+            painter.rect_filled(body, Rounding::same((s * 0.12).max(1.5)), color);
+            painter.circle_filled(p(0.50, 0.63), (s * 0.075).max(1.1), theme::BG);
+            painter.line_segment(
+                [p(0.50, 0.66), p(0.50, 0.77)],
+                Stroke::new((s * 0.08).max(1.1), theme::BG),
+            );
         }
 
         Icon::Biome => {

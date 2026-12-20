@@ -3,7 +3,8 @@
 use crate::canvas::{BrushOutline, BrushOverlay, MapView, Overlay};
 use crate::dialogs::{
     self, CrudOutcome, CustomObjectLayerForm, CustomTerrainForm, Dialog, ExportForm,
-    GroundCoverLayerForm, NewWorldForm, Outcome, PendingAction, PlantsLayerForm,
+    GroundCoverLayerForm, ImportMcForm, MergeMcForm, NewWorldForm, Outcome, PendingAction,
+    PlantsLayerForm,
 };
 use crate::icons::{self, Icon};
 use crate::theme;
@@ -21,8 +22,9 @@ use groundwork_core::render::{self, RenderCustom};
 use groundwork_core::{
     biomes, layers, CustomLayer, Dimension, DimensionKind, GameMode, Terrain, World,
 };
-use groundwork_export::{ExportOptions, ExportReport};
+use groundwork_export::{ExportOptions, ExportReport, ImportStats, MergeStats};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -115,6 +117,21 @@ struct ExportJob {
     target: PathBuf,
 }
 
+/// Minecraft save import running in the background with `(done, total)` chunk progress.
+struct ImportJob {
+    rx: mpsc::Receiver<Result<(World, ImportStats), String>>,
+    progress: Arc<(AtomicUsize, AtomicUsize)>,
+    started: Instant,
+}
+
+/// Non-destructive Minecraft save merge running in the background with `(done, total)` progress.
+struct MergeJob {
+    rx: mpsc::Receiver<Result<MergeStats, String>>,
+    progress: Arc<(AtomicUsize, AtomicUsize)>,
+    started: Instant,
+    target: PathBuf,
+}
+
 /// Whole-map erosion running in the background.
 struct ErodeJob {
     rx: mpsc::Receiver<(Dimension, usize)>,
@@ -143,6 +160,8 @@ pub struct App {
     hover: Option<(i32, i32)>,
     dialog: Option<Dialog>,
     export_job: Option<ExportJob>,
+    import_job: Option<ImportJob>,
+    merge_job: Option<MergeJob>,
     toasts: Vec<Toast>,
     allow_close: bool,
     /// Last window title sent; resending it every frame makes the window
@@ -172,6 +191,8 @@ impl App {
             hover: None,
             dialog: None,
             export_job: None,
+            import_job: None,
+            merge_job: None,
             toasts: Vec::new(),
             allow_close: false,
             window_title: String::new(),
@@ -304,6 +325,10 @@ impl App {
         self.doc.as_ref().is_some_and(|d| d.dirty)
     }
 
+    fn is_mc_io_busy(&self) -> bool {
+        self.export_job.is_some() || self.import_job.is_some() || self.merge_job.is_some()
+    }
+
     // ---------------------------------------------------------- actions --
 
     fn request(&mut self, action: PendingAction) {
@@ -318,6 +343,9 @@ impl App {
         match action {
             PendingAction::New => self.dialog = Some(Dialog::NewWorld(NewWorldForm::default())),
             PendingAction::Open => self.open(),
+            PendingAction::ImportMinecraft => {
+                self.dialog = Some(Dialog::ImportMinecraft(ImportMcForm::new()));
+            }
             PendingAction::ImportHeightMap(form) => self.import_height_map(&form),
             PendingAction::Quit => self.allow_close = true,
         }
@@ -657,6 +685,9 @@ impl App {
     }
 
     fn start_export(&mut self, form: &ExportForm) {
+        if self.is_mc_io_busy() {
+            return;
+        }
         let Some(doc) = self.doc.as_ref() else { return };
         let world = doc.world.clone();
         let target = PathBuf::from(form.path.trim());
@@ -674,6 +705,69 @@ impl App {
         });
         self.export_job = Some(ExportJob {
             rx,
+            started: Instant::now(),
+            target,
+        });
+        self.dialog = None;
+    }
+
+    fn start_import_minecraft(&mut self, form: &ImportMcForm) {
+        if self.is_mc_io_busy() {
+            return;
+        }
+        let source = PathBuf::from(form.path.trim());
+        let options = form.to_options();
+        let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let progress_worker = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = groundwork_export::import_minecraft_with_progress(
+                &source,
+                &options,
+                move |done, total| {
+                    progress_worker.0.store(done, Ordering::Relaxed);
+                    progress_worker.1.store(total, Ordering::Relaxed);
+                },
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+        self.import_job = Some(ImportJob {
+            rx,
+            progress,
+            started: Instant::now(),
+        });
+        self.dialog = None;
+    }
+
+    fn start_merge_minecraft(&mut self, form: &MergeMcForm) {
+        if self.is_mc_io_busy() {
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else { return };
+        let world = doc.world.clone();
+        let target = PathBuf::from(form.path.trim());
+        let options = form.to_options();
+        let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let progress_worker = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        let dir = target.clone();
+        std::thread::spawn(move || {
+            let result = groundwork_export::merge_minecraft_with_progress(
+                &world,
+                &dir,
+                &options,
+                move |done, total| {
+                    progress_worker.0.store(done, Ordering::Relaxed);
+                    progress_worker.1.store(total, Ordering::Relaxed);
+                },
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+        self.merge_job = Some(MergeJob {
+            rx,
+            progress,
             started: Instant::now(),
             target,
         });
@@ -797,7 +891,7 @@ impl App {
         if pressed(ctrl, Key::O) {
             self.request(PendingAction::Open);
         }
-        if pressed(ctrl, Key::E) {
+        if pressed(ctrl, Key::E) && !self.is_mc_io_busy() {
             if let Some(doc) = &self.doc {
                 self.dialog = Some(Dialog::Export(ExportForm::new(&doc.world.name)));
             }
@@ -864,11 +958,22 @@ impl App {
                     {
                         self.request(PendingAction::New);
                     }
+                    let mc_busy = self.is_mc_io_busy();
                     if icons::icon_button(ui, Icon::Open, "Open", false)
                         .on_hover_text(format!("Open ({cmd}+O)"))
                         .clicked()
                     {
                         self.request(PendingAction::Open);
+                    }
+                    if ui
+                        .add_enabled_ui(!mc_busy, |ui| {
+                            icons::icon_button(ui, Icon::Import, "Import MC", false)
+                        })
+                        .inner
+                        .on_hover_text("Import an existing Minecraft Java Edition save")
+                        .clicked()
+                    {
+                        self.request(PendingAction::ImportMinecraft);
                     }
                     let has_doc = self.doc.is_some();
                     if ui
@@ -904,18 +1009,31 @@ impl App {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let exporting = self.export_job.is_some();
-                        let can_export = has_doc && !exporting;
+                        let can_mc_write = has_doc && !mc_busy;
                         let export = ui
-                            .add_enabled_ui(can_export, |ui| {
-                                icons::primary_icon_button(ui, Icon::Export, "Export to Minecraft")
+                            .add_enabled_ui(can_mc_write, |ui| {
+                                icons::primary_icon_button(ui, Icon::Export, "Export")
                             })
                             .inner
-                            .on_hover_text(format!("{cmd}+E"));
+                            .on_hover_text(format!("Export to Minecraft ({cmd}+E)"));
                         if export.clicked() {
                             if let Some(doc) = &self.doc {
                                 self.dialog =
                                     Some(Dialog::Export(ExportForm::new(&doc.world.name)));
+                            }
+                        }
+                        if ui
+                            .add_enabled_ui(can_mc_write, |ui| {
+                                icons::icon_button(ui, Icon::Merge, "Merge", false)
+                            })
+                            .inner
+                            .on_hover_text("Merge changes into an existing Minecraft save")
+                            .clicked()
+                        {
+                            if let Some(doc) = &self.doc {
+                                self.dialog = Some(Dialog::MergeMinecraft(MergeMcForm::new(
+                                    doc.world.imported_from.as_deref(),
+                                )));
                             }
                         }
                         ui.add_space(8.0);
@@ -1416,48 +1534,7 @@ impl App {
                                 theme::card(ui, "Layer", |ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     for (i, layer) in layers::ALL.iter().enumerate() {
-                                        let (icon, color, label) = match layer.id {
-                                            "Frost" => (
-                                                Icon::Frost,
-                                                egui::Color32::from_rgb(0x93, 0xc5, 0xfd),
-                                                "Frost — snow and ice",
-                                            ),
-                                            "Void" => (
-                                                Icon::Void,
-                                                theme::MUTED,
-                                                "Void — remove everything",
-                                            ),
-                                            "FloodWithLava" => (
-                                                Icon::Lava,
-                                                egui::Color32::from_rgb(0xfb, 0x92, 0x3c),
-                                                "Lava instead of water",
-                                            ),
-                                            "Deciduous" => (
-                                                Icon::Deciduous,
-                                                egui::Color32::from_rgb(0x4a, 0xde, 0x80),
-                                                "Deciduous forest — oak, birch",
-                                            ),
-                                            "Pine" => (
-                                                Icon::Pine,
-                                                egui::Color32::from_rgb(0x2d, 0xd4, 0xbf),
-                                                "Pine forest — spruce",
-                                            ),
-                                            "Resources" => (
-                                                Icon::Ores,
-                                                layer.overlay.map_or(theme::ACCENT, |s| {
-                                                    widgets::colour(s.colour)
-                                                }),
-                                                "Ores — underground pockets",
-                                            ),
-                                            "Caverns" => (
-                                                Icon::Caverns,
-                                                layer.overlay.map_or(theme::ACCENT, |s| {
-                                                    widgets::colour(s.colour)
-                                                }),
-                                                "Caverns — underground caves",
-                                            ),
-                                            _ => (Icon::Biome, theme::ACCENT, "Biome"),
-                                        };
+                                        let (icon, color, label) = built_in_layer_ui(layer);
                                         let chosen = icons::icon_selectable(
                                             ui,
                                             self.paint.layer_target == LayerTarget::BuiltIn(i),
@@ -1687,6 +1764,20 @@ impl App {
                                                 RichText::new(hint).small().color(theme::MUTED),
                                             );
                                         });
+                                    } else if let Some(style) = layer.overlay {
+                                        ui.add_space(6.0);
+                                        theme::card(ui, "Overlay", |ui| {
+                                            widgets::overlay_legend(ui, style);
+                                            if layer.id == layers::READ_ONLY.id {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Protected chunks are skipped when merging into a Minecraft save; right-drag clears.",
+                                                    )
+                                                    .small()
+                                                    .color(theme::MUTED),
+                                                );
+                                            }
+                                        });
                                     }
                                     if layer.id == layers::BIOME.id {
                                         ui.add_space(6.0);
@@ -1839,6 +1930,18 @@ impl App {
                     ui.label("Spawn");
                     ui.label(format!("{}, {}", w.spawn.0, w.spawn.1));
                     ui.end_row();
+                    if let Some(src) = &w.imported_from {
+                        ui.label("Imported from");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(src.display().to_string())
+                                    .small()
+                                    .color(theme::MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.end_row();
+                    }
                 });
 
             ui.add_space(4.0);
@@ -2038,6 +2141,38 @@ impl App {
                             {
                                 stat(ui, Icon::Caverns, format!("caverns {caverns}"));
                             }
+                            if dim
+                                .layer_value_at(layers::READ_ONLY, x, y)
+                                .is_some_and(|v| v != 0)
+                            {
+                                let crimson = layers::READ_ONLY
+                                    .overlay
+                                    .map_or(egui::Color32::from_rgb(0xc8, 0x1e, 0x1e), |s| {
+                                        widgets::colour(s.colour)
+                                    });
+                                egui::Frame::none()
+                                    .fill(crimson.gamma_multiply(0.25))
+                                    .rounding(egui::Rounding::same(6.0))
+                                    .stroke(egui::Stroke::new(1.0_f32, crimson))
+                                    .inner_margin(egui::Margin::symmetric(6.0, 1.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            icons::draw_inline(
+                                                ui,
+                                                Icon::Lock,
+                                                11.0,
+                                                egui::Color32::from_rgb(0xf8, 0x71, 0x71),
+                                            );
+                                            ui.label(
+                                                RichText::new("read-only").small().strong().color(
+                                                    egui::Color32::from_rgb(0xfc, 0xa5, 0xa5),
+                                                ),
+                                            );
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
                             for layer in &world.custom_layers {
                                 if let Some(val) = dim
                                     .custom_layer_value_at(&layer.layer_key(), 0, x, y)
@@ -2072,6 +2207,28 @@ impl App {
                                 "Exporting… {:.0}s",
                                 job.started.elapsed().as_secs_f32()
                             )));
+                        }
+                        if let Some(job) = &self.import_job {
+                            let done = job.progress.0.load(Ordering::Relaxed);
+                            let total = job.progress.1.load(Ordering::Relaxed);
+                            ui.add(egui::Spinner::new().size(12.0));
+                            let text = if total > 0 {
+                                format!("Importing MC ({done}/{total})…")
+                            } else {
+                                format!("Importing MC… {:.0}s", job.started.elapsed().as_secs_f32())
+                            };
+                            ui.label(muted(text));
+                        }
+                        if let Some(job) = &self.merge_job {
+                            let done = job.progress.0.load(Ordering::Relaxed);
+                            let total = job.progress.1.load(Ordering::Relaxed);
+                            ui.add(egui::Spinner::new().size(12.0));
+                            let text = if total > 0 {
+                                format!("Merging MC ({done}/{total})…")
+                            } else {
+                                format!("Merging MC… {:.0}s", job.started.elapsed().as_secs_f32())
+                            };
+                            ui.label(muted(text));
                         }
                         if let Some(job) = &self.erode_job {
                             ui.add(egui::Spinner::new().size(12.0));
@@ -2362,7 +2519,7 @@ impl App {
     }
 
     fn welcome(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
-        let card = egui::Rect::from_center_size(rect.center(), vec2(420.0, 280.0));
+        let card = egui::Rect::from_center_size(rect.center(), vec2(420.0, 324.0));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card), |ui| {
             egui::Frame::none()
                 .fill(theme::SURFACE)
@@ -2383,6 +2540,15 @@ impl App {
                         if icons::icon_button(ui, Icon::Open, "Open a .gwork file", false).clicked()
                         {
                             self.open();
+                        }
+                        if ui
+                            .add_enabled_ui(!self.is_mc_io_busy(), |ui| {
+                                icons::icon_button(ui, Icon::Import, "Import MC map", false)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.request(PendingAction::ImportMinecraft);
                         }
                         if icons::icon_button(ui, Icon::HeightMap, "Start from a height map", false)
                             .clicked()
@@ -2443,6 +2609,22 @@ impl App {
                 Outcome::Accept(()) => {
                     let form = form.clone();
                     self.start_export(&form);
+                }
+            },
+            Dialog::ImportMinecraft(form) => match form.show(ctx) {
+                Outcome::Open => {}
+                Outcome::Cancel => self.dialog = None,
+                Outcome::Accept(()) => {
+                    let form = form.clone();
+                    self.start_import_minecraft(&form);
+                }
+            },
+            Dialog::MergeMinecraft(form) => match form.show(ctx) {
+                Outcome::Open => {}
+                Outcome::Cancel => self.dialog = None,
+                Outcome::Accept(()) => {
+                    let form = form.clone();
+                    self.start_merge_minecraft(&form);
                 }
             },
             Dialog::Confirm(action) => {
@@ -2574,15 +2756,7 @@ impl App {
         let Some(job) = &self.export_job else { return };
         match job.rx.try_recv() {
             Ok(Ok(report)) => {
-                let warnings = if report.warnings.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " · {} note(s), e.g. {}",
-                        report.warnings.len(),
-                        report.warnings[0]
-                    )
-                };
+                let warnings = format_warnings(&report.warnings);
                 let text = format!(
                     "Exported {} chunks to {} in {:.1}s{warnings}",
                     report.chunks,
@@ -2600,6 +2774,73 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.export_job = None;
                 self.toast(ToastKind::Error, "Export stopped unexpectedly");
+            }
+        }
+    }
+
+    fn poll_import(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.import_job else { return };
+        match job.rx.try_recv() {
+            Ok(Ok((world, stats))) => {
+                let elapsed = job.started.elapsed().as_secs_f32();
+                let world_name = world.name.clone();
+                self.import_job = None;
+                // set_document resets tile textures, bumps custom_rev, and fits the viewport.
+                self.set_document(Document::new(world, None, false));
+                self.view.view = render::View::Terrain;
+                let warnings = format_warnings(&stats.warnings);
+                self.toast(
+                    ToastKind::Success,
+                    format!(
+                        "Imported \"{world_name}\" ({} chunks, {} tiles, {} read-only) in {elapsed:.1}s{warnings}",
+                        stats.chunks_imported, stats.tiles_created, stats.read_only_chunks,
+                    ),
+                );
+            }
+            Ok(Err(e)) => {
+                self.import_job = None;
+                self.toast(ToastKind::Error, format!("Import failed: {e}"));
+            }
+            Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.import_job = None;
+                self.toast(ToastKind::Error, "Import stopped unexpectedly");
+            }
+        }
+    }
+
+    fn poll_merge(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.merge_job else { return };
+        match job.rx.try_recv() {
+            Ok(Ok(stats)) => {
+                let elapsed = job.started.elapsed().as_secs_f32();
+                let target = job.target.clone();
+                self.merge_job = None;
+                let backup = match &stats.backup_dir {
+                    Some(dir) => format!(" · backup: {}", dir.display()),
+                    None => String::new(),
+                };
+                let warnings = format_warnings(&stats.warnings);
+                self.toast(
+                    ToastKind::Success,
+                    format!(
+                        "Merged into {} in {elapsed:.1}s ({} merged, {} added, {} replaced, {} read-only skipped){backup}{warnings}",
+                        target.display(),
+                        stats.chunks_merged,
+                        stats.chunks_added,
+                        stats.chunks_replaced,
+                        stats.chunks_skipped_readonly,
+                    ),
+                );
+            }
+            Ok(Err(e)) => {
+                self.merge_job = None;
+                self.toast(ToastKind::Error, format!("Merge failed: {e}"));
+            }
+            Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.merge_job = None;
+                self.toast(ToastKind::Error, "Merge stopped unexpectedly");
             }
         }
     }
@@ -2657,6 +2898,8 @@ impl eframe::App for App {
 
         self.shortcuts(ctx);
         self.poll_export(ctx);
+        self.poll_import(ctx);
+        self.poll_merge(ctx);
         self.poll_erosion(ctx);
         self.top_bar(ctx);
         self.status_bar(ctx);
@@ -2667,6 +2910,66 @@ impl eframe::App for App {
             .show(ctx, |ui| self.canvas(ui));
         self.dialogs(ctx);
         self.toasts(ctx);
+    }
+}
+
+/// Formats an optional trailing summary of job warnings for toast notifications.
+fn format_warnings(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        String::new()
+    } else {
+        format!(" · {} note(s), e.g. {}", warnings.len(), warnings[0])
+    }
+}
+
+/// Maps a built-in [`layers::LayerDef`] to its layer-list icon, accent colour, and display label.
+fn built_in_layer_ui(layer: &layers::LayerDef) -> (Icon, egui::Color32, &'static str) {
+    match layer.id {
+        "Frost" => (
+            Icon::Frost,
+            egui::Color32::from_rgb(0x93, 0xc5, 0xfd),
+            "Frost — snow and ice",
+        ),
+        "Void" => (Icon::Void, theme::MUTED, "Void — remove everything"),
+        "FloodWithLava" => (
+            Icon::Lava,
+            egui::Color32::from_rgb(0xfb, 0x92, 0x3c),
+            "Lava instead of water",
+        ),
+        "Deciduous" => (
+            Icon::Deciduous,
+            egui::Color32::from_rgb(0x4a, 0xde, 0x80),
+            "Deciduous forest — oak, birch",
+        ),
+        "Pine" => (
+            Icon::Pine,
+            egui::Color32::from_rgb(0x2d, 0xd4, 0xbf),
+            "Pine forest — spruce",
+        ),
+        "Resources" => (
+            Icon::Ores,
+            layer
+                .overlay
+                .map_or(theme::ACCENT, |s| widgets::colour(s.colour)),
+            "Ores — underground pockets",
+        ),
+        "Caverns" => (
+            Icon::Caverns,
+            layer
+                .overlay
+                .map_or(theme::ACCENT, |s| widgets::colour(s.colour)),
+            "Caverns — underground caves",
+        ),
+        "ReadOnly" => (
+            Icon::Lock,
+            layer
+                .overlay
+                .map_or(egui::Color32::from_rgb(0xc8, 0x1e, 0x1e), |s| {
+                    widgets::colour(s.colour)
+                }),
+            "Read-Only",
+        ),
+        _ => (Icon::Biome, theme::ACCENT, "Biome"),
     }
 }
 
@@ -2696,6 +2999,7 @@ mod tests {
         for layer in [
             layers::RESOURCES,
             layers::CAVERNS,
+            layers::READ_ONLY,
             layers::FROST,
             layers::DECIDUOUS,
             layers::PINE,
@@ -2710,6 +3014,30 @@ mod tests {
                 layer.id
             );
             assert_eq!(LayerOverlay::default_for_view(view), LayerOverlay::All);
+        }
+    }
+
+    #[test]
+    fn read_only_layer_maps_to_lock_icon_and_crimson_overlay() {
+        let (icon, color, label) = built_in_layer_ui(layers::READ_ONLY);
+        assert_eq!(icon, Icon::Lock);
+        assert_eq!(color, egui::Color32::from_rgb(0xc8, 0x1e, 0x1e));
+        assert_eq!(label, "Read-Only");
+
+        // No non-Biome built-in layer should fall through to the Biome fallback arm.
+        for layer in layers::ALL {
+            let (icon, _, label) = built_in_layer_ui(layer);
+            if layer.id == layers::BIOME.id {
+                assert_eq!(icon, Icon::Biome);
+                assert_eq!(label, "Biome");
+            } else {
+                assert_ne!(
+                    icon,
+                    Icon::Biome,
+                    "layer {} fell through to Biome icon",
+                    layer.id
+                );
+            }
         }
     }
 }

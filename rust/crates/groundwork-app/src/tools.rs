@@ -805,4 +805,91 @@ mod tests {
             Some(0)
         );
     }
+
+    #[test]
+    fn painting_and_erasing_read_only_layer_and_filtering_on_it() {
+        let mut dim = Dimension::new(groundwork_core::DimensionKind::Overworld, -64, 320, 1);
+        let tile = dim.ensure_tile(0, 0);
+        for y in 0..groundwork_core::TILE_SIZE {
+            for x in 0..groundwork_core::TILE_SIZE {
+                tile.set_height(x, y, 64.0);
+                tile.set_terrain(x, y, Terrain::Grass);
+            }
+        }
+
+        let ro_idx = layers::ALL
+            .iter()
+            .position(|l| l.id == layers::READ_ONLY.id)
+            .expect("ReadOnly layer should be in layers::ALL");
+        let paint_ro = PaintSettings {
+            layer_target: LayerTarget::BuiltIn(ro_idx),
+            ..Default::default()
+        };
+        let brush = Brush {
+            radius: 4.0,
+            falloff: Falloff::Constant,
+            ..Default::default()
+        };
+        let mut stroke = StrokeState::default();
+
+        // Paint ReadOnly on (64, 64).
+        assert!(apply(
+            Tool::Layer,
+            &mut dim,
+            64,
+            64,
+            0.016,
+            false,
+            &brush,
+            &paint_ro,
+            None,
+            &mut stroke,
+        )
+        .is_some());
+        assert_eq!(dim.layer_value_at(layers::READ_ONLY, 64, 64), Some(1));
+
+        // Using Except-on ReadOnly skips the protected column while painting outside it.
+        let mut filtered_brush = Brush {
+            radius: 10.0,
+            falloff: Falloff::Constant,
+            ..Default::default()
+        };
+        filtered_brush.filter.except_on_enabled = true;
+        filtered_brush.filter.except_on_target = MaterialTarget::Layer(layers::READ_ONLY.id);
+        let paint_sand = PaintSettings {
+            terrain: Terrain::Sand,
+            ..Default::default()
+        };
+        assert!(apply(
+            Tool::Terrain,
+            &mut dim,
+            64,
+            64,
+            0.016,
+            false,
+            &filtered_brush,
+            &paint_sand,
+            None,
+            &mut stroke,
+        )
+        .is_some());
+        assert_eq!(dim.terrain_at(64, 64), Some(Terrain::Grass));
+        assert_eq!(dim.terrain_at(72, 64), Some(Terrain::Sand));
+
+        // Right-drag clears ReadOnly back to 0.
+        assert!(apply(
+            Tool::Layer,
+            &mut dim,
+            64,
+            64,
+            0.016,
+            true,
+            &brush,
+            &paint_ro,
+            None,
+            &mut stroke,
+        )
+        .is_some());
+        assert_eq!(dim.layer_value_at(layers::READ_ONLY, 64, 64), Some(0));
+    }
 }
