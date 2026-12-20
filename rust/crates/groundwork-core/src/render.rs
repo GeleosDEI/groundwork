@@ -119,23 +119,25 @@ pub enum View {
 
 /// Which non-surface layer overlays to composite on top of a rendered map view.
 ///
-/// Painted underground and annotation layers (`Resources`, `Caverns`, and
-/// future layers such as `ReadOnly` or custom layers) have no direct surface
-/// block appearance. Only per-column painted values (`value != layer.default`)
-/// are drawn, so global export settings like `dim.resources_level` never tint
-/// unpainted terrain.
+/// Painted underground and annotation layers (`Resources`, `Caverns`,
+/// `ReadOnly`, and custom layers) have no direct surface block appearance.
+/// Only per-column painted values (`value != layer.default`) are drawn, so
+/// global export settings like `dim.resources_level` never tint unpainted
+/// terrain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LayerOverlay {
     /// No extra layer overlays (plain terrain/surface features or biomes).
     None,
     /// All built-in overlay layers in [`layers::OVERLAY_LAYERS`] (`Resources`,
-    /// `Caverns`, and future built-in overlay layers).
+    /// `Caverns`, and `ReadOnly`).
     #[default]
     All,
     /// Only the painted `Resources` (Ores) layer (`1..=15`).
     Resources,
     /// Only the painted `Caverns` layer (`1..=15`).
     Caverns,
+    /// Only the painted `ReadOnly` chunk-protection layer (`0` or `1`).
+    ReadOnly,
     /// A specific built-in layer identified by [`layers::LayerDef::id`],
     /// rendered with its configured [`layers::OverlayStyle`].
     Layer(&'static str),
@@ -166,6 +168,8 @@ impl LayerOverlay {
             Some(LayerOverlay::Resources)
         } else if layer.id == layers::CAVERNS.id {
             Some(LayerOverlay::Caverns)
+        } else if layer.id == layers::READ_ONLY.id {
+            Some(LayerOverlay::ReadOnly)
         } else {
             layer
                 .overlay
@@ -426,6 +430,13 @@ fn narrow_overlay_for_tile(tile: &crate::tile::Tile, overlay: LayerOverlay) -> L
                 LayerOverlay::None
             }
         }
+        LayerOverlay::ReadOnly => {
+            if tile.has_layer_data(layers::READ_ONLY) {
+                LayerOverlay::ReadOnly
+            } else {
+                LayerOverlay::None
+            }
+        }
         LayerOverlay::Layer(id) => {
             if layers::find(id).is_some_and(|l| l.overlay.is_some() && tile.has_layer_data(l)) {
                 LayerOverlay::Layer(id)
@@ -574,6 +585,11 @@ fn apply_overlays(
         LayerOverlay::Caverns => {
             if let Some(style) = layers::CAVERNS.overlay {
                 apply_layer_overlay(rgb, dim, x, y, step, layers::CAVERNS, style);
+            }
+        }
+        LayerOverlay::ReadOnly => {
+            if let Some(style) = layers::READ_ONLY.overlay {
+                apply_layer_overlay(rgb, dim, x, y, step, layers::READ_ONLY, style);
             }
         }
         LayerOverlay::Layer(id) => {
@@ -734,6 +750,7 @@ mod tests {
         let mut all = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
         let mut ores = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
         let mut caverns = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+        let mut read_only = vec![0u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
 
         assert!(render_tile_lod_overlay(
             &dim,
@@ -767,10 +784,19 @@ mod tests {
             LayerOverlay::Caverns,
             &mut caverns
         ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::ReadOnly,
+            &mut read_only
+        ));
 
         assert_eq!(none, all);
         assert_eq!(none, ores);
         assert_eq!(none, caverns);
+        assert_eq!(none, read_only);
     }
 
     #[test]
@@ -979,10 +1005,88 @@ mod tests {
     }
 
     #[test]
+    fn read_only_cross_hatch_overlay_renders_on_terrain_and_all() {
+        let mut dim = flat_overworld_tile();
+        dim.mark_chunk_read_only(1, 0, true); // x in 16..32, y in 0..16
+
+        let len = (TILE_SIZE * TILE_SIZE * 4) as usize;
+        let (mut base, mut ro, mut all, mut by_id) = (
+            vec![0u8; len],
+            vec![0u8; len],
+            vec![0u8; len],
+            vec![0u8; len],
+        );
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::None,
+            &mut base
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::ReadOnly,
+            &mut ro
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::All,
+            &mut all
+        ));
+        assert!(render_tile_lod_overlay(
+            &dim,
+            0,
+            0,
+            1,
+            LayerOverlay::Layer("ReadOnly"),
+            &mut by_id
+        ));
+
+        assert_eq!(
+            LayerOverlay::for_layer(layers::READ_ONLY),
+            Some(LayerOverlay::ReadOnly)
+        );
+        assert_eq!(ro, all);
+        assert_eq!(ro, by_id);
+
+        // Unpainted chunks remain identical to the base render.
+        assert_eq!(
+            pixel_rgb(&base, TILE_SIZE, 4, 4),
+            pixel_rgb(&ro, TILE_SIZE, 4, 4)
+        );
+
+        // Crimson tint raises red and lowers green inside the protected chunk.
+        for y in 0..16 {
+            for x in 16..32 {
+                let b = pixel_rgb(&base, TILE_SIZE, x, y);
+                let r = pixel_rgb(&ro, TILE_SIZE, x, y);
+                assert!(r[0] > b[0], "expected crimson red shift at ({x},{y})");
+                assert!(r[1] < b[1], "expected lower green at ({x},{y})");
+            }
+        }
+
+        // CrossHatch produces stronger crimson on grid lines (x+y ≡ 0 or x-y ≡ 0 mod 6)
+        // than on interior wash pixels.
+        let line_px = pixel_rgb(&ro, TILE_SIZE, 18, 0); // (18 + 0) % 6 == 0
+        let wash_px = pixel_rgb(&ro, TILE_SIZE, 19, 0); // neither 19 % 6 == 0
+        assert!(
+            line_px[0] > wash_px[0] + 40,
+            "expected crisp CrossHatch contrast: line={line_px:?}, wash={wash_px:?}"
+        );
+    }
+
+    #[test]
     fn extensible_layer_by_id_and_custom_overlay() {
-        static READ_ONLY: layers::LayerDef = layers::LayerDef {
-            id: "ReadOnly",
-            description: "protected columns not modified on merge",
+        static CUSTOM_NOTE: layers::LayerDef = layers::LayerDef {
+            id: "CustomNote",
+            description: "custom annotation overlay",
             size: layers::DataSize::Bit,
             default: 0,
             overlay: Some(layers::OverlayStyle {
@@ -995,7 +1099,7 @@ mod tests {
         for y in 0..16 {
             for x in 0..16 {
                 dim.set_layer_value_at(layers::RESOURCES, x, y, 12);
-                dim.set_layer_value_at(&READ_ONLY, x + 16, y, 1);
+                dim.set_layer_value_at(&CUSTOM_NOTE, x + 16, y, 1);
             }
         }
 
@@ -1033,7 +1137,8 @@ mod tests {
             LayerOverlay::None,
             &mut base
         ));
-        let custom_overlay = LayerOverlay::for_layer(&READ_ONLY).unwrap();
+        let custom_overlay = LayerOverlay::for_layer(&CUSTOM_NOTE).unwrap();
+        assert!(matches!(custom_overlay, LayerOverlay::Custom { .. }));
         assert!(render_tile_lod_overlay(
             &dim,
             0,

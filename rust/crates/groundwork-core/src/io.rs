@@ -17,8 +17,8 @@ use std::path::Path;
 const MAGIC: &[u8; 4] = b"GWRK";
 /// 1: initial format. 2: dimensions gained resources and caverns levels, and
 /// tiles store uniform data and heights compactly. 3: worlds gained
-/// `custom_terrains` and `custom_layers`.
-const FORMAT_VERSION: u32 = 3;
+/// `custom_terrains` and `custom_layers`. 4: worlds gained `imported_from`.
+const FORMAT_VERSION: u32 = 4;
 
 #[derive(Debug)]
 pub enum Error {
@@ -104,6 +104,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<World, Error> {
     Ok(match version {
         1 => bincode::deserialize_from::<_, v1::World>(data)?.into(),
         2 => bincode::deserialize_from::<_, v2::World>(data)?.into(),
+        3 => bincode::deserialize_from::<_, v3::World>(data)?.into(),
         _ => bincode::deserialize_from(data)?,
     })
 }
@@ -246,6 +247,43 @@ mod v2 {
                 w.allow_cheats,
                 w.map_features,
                 w.dimensions,
+            )
+        }
+    }
+}
+
+/// The version 3 layout, kept so v3 `.gwork` files open with `imported_from: None`.
+mod v3 {
+    use crate::custom::{CustomLayer, CustomTerrain};
+    use crate::dimension::Dimension;
+    use crate::world::GameMode;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    pub struct World {
+        name: String,
+        seed: u64,
+        spawn: (i32, i32),
+        game_mode: GameMode,
+        allow_cheats: bool,
+        map_features: bool,
+        dimensions: Vec<Dimension>,
+        custom_terrains: Vec<CustomTerrain>,
+        custom_layers: Vec<CustomLayer>,
+    }
+
+    impl From<World> for crate::world::World {
+        fn from(w: World) -> Self {
+            crate::world::World::from_v3(
+                w.name,
+                w.seed,
+                w.spawn,
+                w.game_mode,
+                w.allow_cheats,
+                w.map_features,
+                w.dimensions,
+                w.custom_terrains,
+                w.custom_layers,
             )
         }
     }
@@ -401,6 +439,7 @@ mod tests {
         assert_eq!((dim.resources_level, dim.caverns_level), (8, 0));
         assert!(world.custom_terrains.is_empty());
         assert!(world.custom_layers.is_empty());
+        assert!(world.imported_from.is_none());
     }
 
     #[test]
@@ -457,6 +496,7 @@ mod tests {
         assert_eq!(migrated.spawn, (4, -3));
         assert!(migrated.custom_terrains.is_empty());
         assert!(migrated.custom_layers.is_empty());
+        assert!(migrated.imported_from.is_none());
 
         // Now populate custom terrains + all 3 custom layer variants and round-trip v3.
         let mut world = World::new("CustomV3", 11, dim);
@@ -571,5 +611,88 @@ mod tests {
             .tile(0, 0)
             .unwrap()
             .has_custom_layer_data(&key));
+    }
+
+    #[test]
+    fn opens_version_3_files_and_round_trips_version_4_imported_from() {
+        use crate::custom::{CustomLayer, CustomTerrain, MixedMaterial};
+        use crate::dimension::Dimension;
+        use crate::world::GameMode;
+        use std::path::PathBuf;
+
+        #[derive(serde::Serialize)]
+        struct V3World {
+            name: String,
+            seed: u64,
+            spawn: (i32, i32),
+            game_mode: GameMode,
+            allow_cheats: bool,
+            map_features: bool,
+            dimensions: Vec<Dimension>,
+            custom_terrains: Vec<CustomTerrain>,
+            custom_layers: Vec<CustomLayer>,
+        }
+
+        let mut dim = generate(&GenerateOptions {
+            width_tiles: 1,
+            length_tiles: 1,
+            seed: 19,
+            ..Default::default()
+        })
+        .unwrap();
+        dim.mark_chunk_read_only(0, 0, true);
+
+        let custom_terrain = CustomTerrain {
+            slot: 1,
+            name: "Basalt".into(),
+            colour: [0x22, 0x22, 0x28],
+            material: MixedMaterial::simple("minecraft:basalt"),
+            default_biome: 1,
+        };
+        let v3_world = V3World {
+            name: "LegacyV3".into(),
+            seed: 19,
+            spawn: (8, 12),
+            game_mode: GameMode::Adventure,
+            allow_cheats: true,
+            map_features: false,
+            dimensions: vec![dim.clone()],
+            custom_terrains: vec![custom_terrain.clone()],
+            custom_layers: Vec::new(),
+        };
+        let v3_path =
+            std::env::temp_dir().join(format!("groundwork-v3-mig-{}.gwork", std::process::id()));
+        {
+            let mut out = File::create(&v3_path).unwrap();
+            out.write_all(MAGIC).unwrap();
+            out.write_all(&3u32.to_be_bytes()).unwrap();
+            let mut gz = GzEncoder::new(out, Compression::fast());
+            bincode::serialize_into(&mut gz, &v3_world).unwrap();
+            gz.finish().unwrap();
+        }
+
+        let migrated = load(&v3_path).unwrap();
+        std::fs::remove_file(&v3_path).ok();
+        assert_eq!(migrated.name, "LegacyV3");
+        assert_eq!(migrated.spawn, (8, 12));
+        assert_eq!(migrated.game_mode, GameMode::Adventure);
+        assert_eq!(migrated.custom_terrains, vec![custom_terrain]);
+        assert!(migrated.imported_from.is_none());
+        assert!(migrated.dimensions()[0].is_chunk_read_only(0, 0));
+
+        // Round-trip v4 with imported_from populated and ReadOnly chunks preserved.
+        let mut v4_world = World::new("ImportedV4", 19, dim);
+        let source = PathBuf::from("/saves/my_minecraft_map");
+        v4_world.imported_from = Some(source.clone());
+
+        let v4_path =
+            std::env::temp_dir().join(format!("groundwork-v4-{}.gwork", std::process::id()));
+        save(&v4_world, &v4_path).unwrap();
+        let back = load(&v4_path).unwrap();
+        std::fs::remove_file(&v4_path).ok();
+
+        assert_eq!(back.imported_from, Some(source));
+        assert!(back.dimensions()[0].is_chunk_read_only(0, 0));
+        assert!(!back.dimensions()[0].is_chunk_read_only(1, 0));
     }
 }

@@ -291,6 +291,11 @@ mod tests {
         assert!(MaterialTarget::Layer("Biome").matches(&d, 50, 10));
         assert!(!MaterialTarget::Layer("Biome").matches(&d, 10, 10));
         assert!(!MaterialTarget::Layer("NoSuchLayer").matches(&d, 50, 10));
+
+        d.set_layer_value_at(layers::READ_ONLY, 50, 10, 1);
+        assert!(MaterialTarget::Layer("ReadOnly").matches(&d, 50, 10));
+        assert!(MaterialTarget::Layer("readonly").matches(&d, 50, 10));
+        assert!(!MaterialTarget::Layer("ReadOnly").matches(&d, 10, 10));
     }
 
     #[test]

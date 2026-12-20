@@ -129,8 +129,19 @@ pub const CAVERNS: &LayerDef = &LayerDef {
         pattern: OverlayPattern::DiagonalHatch,
     }),
 };
+/// Port of `ReadOnly`: marks chunks to leave untouched when merging with a Minecraft map.
+pub const READ_ONLY: &LayerDef = &LayerDef {
+    id: "ReadOnly",
+    description: "Protect chunks from edits when merging with a Minecraft map",
+    size: DataSize::Bit,
+    default: 0,
+    overlay: Some(OverlayStyle {
+        colour: [0xc8, 0x1e, 0x1e],
+        pattern: OverlayPattern::CrossHatch,
+    }),
+};
 
-pub const ALL: [&LayerDef; 8] = [
+pub const ALL: [&LayerDef; 9] = [
     FROST,
     VOID,
     FLOOD_WITH_LAVA,
@@ -139,13 +150,36 @@ pub const ALL: [&LayerDef; 8] = [
     PINE,
     RESOURCES,
     CAVERNS,
+    READ_ONLY,
 ];
 
 pub const TREE_LAYERS: [&LayerDef; 2] = [DECIDUOUS, PINE];
 
 /// Non-surface layers rendered as visual overlays when `LayerOverlay::All` is active.
-pub const OVERLAY_LAYERS: [&LayerDef; 2] = [RESOURCES, CAVERNS];
+pub const OVERLAY_LAYERS: [&LayerDef; 3] = [RESOURCES, CAVERNS, READ_ONLY];
 
 pub fn find(id: &str) -> Option<&'static LayerDef> {
     ALL.iter().copied().find(|l| l.id.eq_ignore_ascii_case(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_layer_registered_and_findable() {
+        assert_eq!(ALL.len(), 9);
+        assert_eq!(OVERLAY_LAYERS.len(), 3);
+        assert_eq!(find("ReadOnly"), Some(READ_ONLY));
+        assert_eq!(find("readonly"), Some(READ_ONLY));
+        assert_eq!(READ_ONLY.size, DataSize::Bit);
+        assert_eq!(READ_ONLY.default, 0);
+        assert_eq!(
+            READ_ONLY.overlay,
+            Some(OverlayStyle {
+                colour: [0xc8, 0x1e, 0x1e],
+                pattern: OverlayPattern::CrossHatch,
+            })
+        );
+    }
 }

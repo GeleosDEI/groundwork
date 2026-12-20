@@ -287,6 +287,51 @@ impl Dimension {
             .is_some()
     }
 
+    /// Returns `true` if any column in the 16×16 Minecraft chunk `(cx, cz)`
+    /// (`x in cx*16..cx*16+16`, `y in cz*16..cz*16+16`) has the
+    /// [`crate::layers::READ_ONLY`] layer set. Missing tiles are not read-only.
+    pub fn is_chunk_read_only(&self, cx: i32, cz: i32) -> bool {
+        let (tx, lx0) = split(cx * 16);
+        let (ty, ly0) = split(cz * 16);
+        let Some(tile) = self.tile(tx, ty) else {
+            return false;
+        };
+        if !tile.has_layer_data(crate::layers::READ_ONLY) {
+            return false;
+        }
+        for ly in ly0..ly0 + 16 {
+            for lx in lx0..lx0 + 16 {
+                if tile.layer_value(crate::layers::READ_ONLY, lx, ly) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Sets or clears [`crate::layers::READ_ONLY`] on all 16×16 columns of
+    /// Minecraft chunk `(cx, cz)`. Does nothing if no tile covers the chunk.
+    pub fn mark_chunk_read_only(&mut self, cx: i32, cz: i32, value: bool) {
+        let (tx, lx0) = split(cx * 16);
+        let (ty, ly0) = split(cz * 16);
+        if !value
+            && !self
+                .tile(tx, ty)
+                .is_some_and(|t| t.has_layer_data(crate::layers::READ_ONLY))
+        {
+            return;
+        }
+        let Some(tile) = self.tile_mut(tx, ty) else {
+            return;
+        };
+        let v = u8::from(value);
+        for ly in ly0..ly0 + 16 {
+            for lx in lx0..lx0 + 16 {
+                tile.set_layer_value(crate::layers::READ_ONLY, lx, ly, v);
+            }
+        }
+    }
+
     /// Reads a dynamic/custom layer value at `(x, y)` by string key.
     pub fn custom_layer_value_at(&self, key: &str, default: u8, x: i32, y: i32) -> Option<u8> {
         self.column(x, y)
@@ -355,6 +400,68 @@ mod tests {
                 y1: -1
             })
         );
+    }
+
+    #[test]
+    fn chunk_read_only_helpers_cover_positive_and_negative_chunks() {
+        use crate::layers;
+
+        let mut d = Dimension::new(DimensionKind::Overworld, -64, 320, 7);
+        d.ensure_tile(0, 0);
+        d.ensure_tile(-1, -1);
+
+        // Unpainted chunks (including missing tiles) are not read-only.
+        assert!(!d.is_chunk_read_only(0, 0));
+        assert!(!d.is_chunk_read_only(-1, -1));
+        assert!(!d.is_chunk_read_only(50, 50));
+
+        // Marking a missing chunk is a no-op.
+        d.mark_chunk_read_only(50, 50, true);
+        assert!(!d.is_chunk_read_only(50, 50));
+
+        // Painting a single column makes its chunk read-only, leaving neighbours untouched.
+        assert!(d.set_layer_value_at(layers::READ_ONLY, 17, 3, 1));
+        assert!(d.is_chunk_read_only(1, 0));
+        assert!(!d.is_chunk_read_only(0, 0));
+        assert!(!d.is_chunk_read_only(2, 0));
+
+        // Clearing the whole chunk clears that column.
+        d.mark_chunk_read_only(1, 0, false);
+        assert!(!d.is_chunk_read_only(1, 0));
+        assert_eq!(d.layer_value_at(layers::READ_ONLY, 17, 3), Some(0));
+
+        // Marking a negative chunk sets all 256 columns and stays within chunk bounds.
+        d.mark_chunk_read_only(-1, -1, true);
+        assert!(d.is_chunk_read_only(-1, -1));
+        assert!(!d.is_chunk_read_only(-2, -1));
+        assert!(!d.is_chunk_read_only(-1, -2));
+        for z in -16..0 {
+            for x in -16..0 {
+                assert_eq!(d.layer_value_at(layers::READ_ONLY, x, z), Some(1));
+            }
+        }
+        assert_eq!(d.layer_value_at(layers::READ_ONLY, -17, -1), Some(0));
+
+        d.mark_chunk_read_only(-1, -1, false);
+        assert!(!d.is_chunk_read_only(-1, -1));
+        assert_eq!(d.layer_value_at(layers::READ_ONLY, -1, -1), Some(0));
+
+        // Brush painting READ_ONLY marks the touched chunk read-only.
+        let touched = crate::ops::paint_layer(
+            &mut d,
+            crate::ops::Shape::Circle {
+                x: 40,
+                y: 40,
+                radius: 4.0,
+            },
+            crate::ops::Falloff::Constant,
+            layers::READ_ONLY,
+            1,
+        );
+        assert!(touched > 0);
+        assert_eq!(d.layer_value_at(layers::READ_ONLY, 40, 40), Some(1));
+        assert!(d.is_chunk_read_only(2, 2));
+        assert!(!d.is_chunk_read_only(0, 0));
     }
 }
 

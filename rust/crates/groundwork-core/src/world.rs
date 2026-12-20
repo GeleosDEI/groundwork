@@ -3,6 +3,7 @@
 use crate::custom::{CustomLayer, CustomTerrain};
 use crate::dimension::{Dimension, DimensionKind};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GameMode {
@@ -41,10 +42,12 @@ pub struct World {
     pub custom_terrains: Vec<CustomTerrain>,
     /// User-defined paintable custom layers (Objects, GroundCover, Plants).
     pub custom_layers: Vec<CustomLayer>,
+    /// Source Minecraft save directory when this world was imported from an existing map.
+    pub imported_from: Option<PathBuf>,
 }
 
 impl World {
-    /// Reassembles a world from saved parts (used by format migrations).
+    /// Reassembles a world from saved v1/v2 parts (before custom assets and `imported_from`).
     pub(crate) fn from_parts(
         name: String,
         seed: u64,
@@ -54,6 +57,32 @@ impl World {
         map_features: bool,
         dimensions: Vec<Dimension>,
     ) -> Self {
+        Self::from_v3(
+            name,
+            seed,
+            spawn,
+            game_mode,
+            allow_cheats,
+            map_features,
+            dimensions,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    /// Reassembles a world from saved v3 parts (before `imported_from` existed).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_v3(
+        name: String,
+        seed: u64,
+        spawn: (i32, i32),
+        game_mode: GameMode,
+        allow_cheats: bool,
+        map_features: bool,
+        dimensions: Vec<Dimension>,
+        custom_terrains: Vec<CustomTerrain>,
+        custom_layers: Vec<CustomLayer>,
+    ) -> Self {
         World {
             name,
             seed,
@@ -62,8 +91,9 @@ impl World {
             allow_cheats,
             map_features,
             dimensions,
-            custom_terrains: Vec::new(),
-            custom_layers: Vec::new(),
+            custom_terrains,
+            custom_layers,
+            imported_from: None,
         }
     }
 
@@ -79,6 +109,7 @@ impl World {
             dimensions: vec![overworld],
             custom_terrains: Vec::new(),
             custom_layers: Vec::new(),
+            imported_from: None,
         }
     }
 
