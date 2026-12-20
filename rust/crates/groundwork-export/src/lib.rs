@@ -9,6 +9,7 @@
 //! lighting and height maps itself on first load.
 
 mod chunk;
+mod custom;
 mod level;
 mod materials;
 mod trees;
@@ -190,7 +191,8 @@ pub fn export_with_progress(
             DimensionKind::End => dir.join("DIM1").join("region"),
         };
         std::fs::create_dir_all(&region_dir)?;
-        let (chunks, regions) = export_dimension(dim, &region_dir, options, &warnings, &tick)?;
+        let (chunks, regions) =
+            export_dimension(world, dim, &region_dir, options, &warnings, &tick)?;
         report.chunks += chunks;
         report.regions += regions;
     }
@@ -226,6 +228,7 @@ fn region_coords(dim: &Dimension) -> Vec<(i32, i32)> {
 
 /// Exports one dimension's tiles, one region (4×4 tiles) per worker thread.
 fn export_dimension(
+    world: &World,
     dim: &Dimension,
     region_dir: &Path,
     options: &ExportOptions,
@@ -249,12 +252,7 @@ fn export_dimension(
         .threads
         .unwrap_or_else(balanced_threads)
         .clamp(1, regions.len().max(1));
-    let ctx = chunk::Context {
-        data_version: options.version.data_version(),
-        materials: materials::Materials::new(dim.seed),
-        // CavernsExporter seeds its noise with the world seed plus this.
-        caverns: groundwork_core::noise::PerlinNoise::new(dim.seed.wrapping_add(53_123_467)),
-    };
+    let ctx = chunk::Context::new(world, dim, options.version.data_version());
     let next = Mutex::new(regions.iter());
     let chunk_total = Mutex::new(0usize);
     let first_error: Mutex<Option<Error>> = Mutex::new(None);

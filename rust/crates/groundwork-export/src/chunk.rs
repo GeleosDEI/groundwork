@@ -3,27 +3,61 @@
 use crate::materials::{Materials, Plant};
 use groundwork_core::dimension::split;
 use groundwork_core::noise::hash01;
-use groundwork_core::{biomes, layers, Dimension, Tile};
+use groundwork_core::{
+    biomes, layers, BlockSpec, CustomLayer, CustomTerrain, Dimension, Tile, World,
+};
 use groundwork_nbt::{compound, Compound, List, Tag, TAG_COMPOUND};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 const AIR: &str = "minecraft:air";
 const STONE: &str = "minecraft:stone";
 
 /// Per-dimension state shared by every chunk of an export.
-pub struct Context {
+pub struct Context<'a> {
     pub data_version: i32,
+    pub world_seed: u64,
     pub materials: Materials,
     pub caverns: groundwork_core::noise::PerlinNoise,
+    /// Lookup table indexed by custom terrain slot (`1..=96`).
+    custom_terrains: [Option<&'a CustomTerrain>; 97],
+    pub custom_layers: &'a [CustomLayer],
 }
 
-/// Small plants and snow layers that trees may grow through.
+impl<'a> Context<'a> {
+    pub fn new(world: &'a World, dim: &Dimension, data_version: i32) -> Self {
+        let mut custom_terrains = [None; 97];
+        for ct in &world.custom_terrains {
+            if (1..=96).contains(&ct.slot) {
+                custom_terrains[ct.slot as usize] = Some(ct);
+            }
+        }
+        Context {
+            data_version,
+            world_seed: world.seed,
+            materials: Materials::new(dim.seed),
+            // CavernsExporter seeds its noise with the world seed plus this.
+            caverns: groundwork_core::noise::PerlinNoise::new(dim.seed.wrapping_add(53_123_467)),
+            custom_terrains,
+            custom_layers: &world.custom_layers,
+        }
+    }
+
+    /// Returns the configured [`CustomTerrain`] for slot `1..=96`, if present.
+    pub fn custom_terrain(&self, slot: u8) -> Option<&'a CustomTerrain> {
+        self.custom_terrains.get(slot as usize).copied().flatten()
+    }
+}
+
+/// Air, small plants, and snow layers that trees may grow through.
 fn replaceable(name: &str) -> bool {
     let id = name.split('[').next().unwrap_or(name);
     matches!(
         id,
-        "minecraft:snow"
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:snow"
             | "minecraft:short_grass"
             | "minecraft:tall_grass"
             | "minecraft:fern"
@@ -46,11 +80,13 @@ fn replaceable(name: &str) -> bool {
     )
 }
 
-/// Chunk-wide block palette plus per-block indices into it. Palette
-/// entries are block ids with optional properties, e.g.
-/// `minecraft:oak_leaves[persistent=true]`.
+/// Chunk-wide block palette plus per-block indices into it. Palette entries
+/// store parsed [`BlockSpec`] values so both block identifiers and dynamic
+/// state properties serialize cleanly to Anvil `block_states`.
 pub(crate) struct Blocks {
-    palette: Vec<String>,
+    palette: Vec<BlockSpec>,
+    /// Canonical block-state string -> palette index for O(1) interning.
+    index: HashMap<String, u16>,
     /// Per palette entry: may trees overwrite it?
     replaceable: Vec<bool>,
     min_y: i32,
@@ -59,26 +95,58 @@ pub(crate) struct Blocks {
 
 impl Blocks {
     fn new(min_y: i32, max_y: i32) -> Self {
+        let air = BlockSpec::parse(AIR);
+        let mut index = HashMap::new();
+        index.insert(AIR.to_owned(), 0);
         Blocks {
-            palette: vec![AIR.to_owned()],
+            palette: vec![air],
+            index,
             replaceable: vec![true],
             min_y,
             data: vec![0; ((max_y - min_y) * 256) as usize],
         }
     }
 
-    pub(crate) fn id(&mut self, name: &str) -> u16 {
-        match self.palette.iter().position(|p| p == name) {
-            Some(i) => i as u16,
-            None => {
-                self.palette.push(name.to_owned());
-                self.replaceable.push(replaceable(name));
-                (self.palette.len() - 1) as u16
-            }
+    /// Interns a block state string (e.g. `"minecraft:oak_log[axis=y]"`) into
+    /// the chunk palette, preserving any state properties.
+    pub(crate) fn id(&mut self, spec_str: &str) -> u16 {
+        if let Some(&id) = self.index.get(spec_str) {
+            return id;
         }
+        let spec = BlockSpec::parse(spec_str);
+        self.id_spec(&spec)
     }
 
+    /// Interns a parsed [`BlockSpec`] into the chunk palette, canonicalizing
+    /// namespace and property order so equivalent states share one entry.
+    pub(crate) fn id_spec(&mut self, spec: &BlockSpec) -> u16 {
+        let mut canonical = spec.clone();
+        if canonical.name.is_empty() {
+            canonical.name = AIR.to_owned();
+        } else if !canonical.name.contains(':') {
+            canonical.name = format!("minecraft:{}", canonical.name);
+        }
+        if canonical.properties.len() > 1 {
+            canonical.properties.sort();
+        }
+        let key = canonical.to_string();
+        if let Some(&id) = self.index.get(&key) {
+            return id;
+        }
+        let id = self.palette.len() as u16;
+        self.replaceable.push(replaceable(&canonical.name));
+        self.palette.push(canonical);
+        self.index.insert(key, id);
+        id
+    }
+
+    /// Base block identifier (without `[properties]`) for a palette entry.
     pub(crate) fn name(&self, id: u16) -> &str {
+        &self.palette[id as usize].name
+    }
+
+    /// Full parsed [`BlockSpec`] (name and properties) for a palette entry.
+    pub(crate) fn spec(&self, id: u16) -> &BlockSpec {
         &self.palette[id as usize]
     }
 
@@ -139,6 +207,9 @@ pub fn build(
             let height = tile.int_height(tx, ty).clamp(min_y, max_y - 1);
             let water = tile.water_level(tx, ty).min(max_y - 1);
             let terrain = tile.terrain(tx, ty);
+            let custom_terrain = terrain
+                .custom_slot()
+                .and_then(|slot| ctx.custom_terrain(slot));
             let underwater = water > height;
             let frost = tile.layer_value(layers::FROST, tx, ty) == 1;
             let lava = tile.layer_value(layers::FLOOD_WITH_LAVA, tx, ty) == 1;
@@ -147,6 +218,7 @@ pub fn build(
                 let value = tile.layer_value(layers::BIOME, tx, ty);
                 column_biomes[(lz / 4) as usize][(lx / 4) as usize] = resolve_biome(
                     value,
+                    custom_terrain.map(|ct| ct.default_biome),
                     biomes::Column {
                         kind: dim.kind,
                         terrain,
@@ -164,29 +236,34 @@ pub fn build(
                 continue;
             }
 
-            let info = terrain.info();
-            let (top, under) = match (info.top, info.under) {
-                (Some(t), Some(u)) => (t, u),
-                _ => {
-                    problems.insert(format!(
-                        "{} is a custom terrain, which is not supported yet; exported as stone",
-                        info.name
-                    ));
-                    (STONE, STONE)
-                }
-            };
-            // Minecraft turns submerged grass and mycelium into dirt on random
-            // ticks anyway; do it up front. (Java WorldPainter leaves this to
-            // the game.)
-            let top = if underwater && matches!(top, "minecraft:grass_block" | "minecraft:mycelium")
-            {
-                "minecraft:dirt"
+            let (top_id, under_id) = if custom_terrain.is_some() {
+                // Custom terrains sample their MixedMaterial per voxel below.
+                (0u16, 0u16)
             } else {
-                top
+                let info = terrain.info();
+                let (top, under) = match (info.top, info.under) {
+                    (Some(t), Some(u)) => (t, u),
+                    _ => {
+                        problems.insert(format!(
+                            "{} is a custom terrain, which is not supported yet; exported as stone",
+                            info.name
+                        ));
+                        (STONE, STONE)
+                    }
+                };
+                // Minecraft turns submerged grass and mycelium into dirt on random
+                // ticks anyway; do it up front. (Java WorldPainter leaves this to
+                // the game.)
+                let top = if underwater
+                    && matches!(top, "minecraft:grass_block" | "minecraft:mycelium")
+                {
+                    "minecraft:dirt"
+                } else {
+                    top
+                };
+                (blocks.id(top), blocks.id(under))
             };
 
-            let top_id = blocks.id(top);
-            let under_id = blocks.id(under);
             let bedrock_id = blocks.id("minecraft:bedrock");
             let subsurface_id = blocks.id(&dim.subsurface_block);
             let deepslate_id = blocks.id("minecraft:deepslate");
@@ -201,20 +278,26 @@ pub fn build(
             columns.rock_top[lz as usize][lx as usize] = height - depth_limit;
             columns.height[lz as usize][lx as usize] = height;
 
+            let mut surface_id = top_id;
             for y in min_y..=height {
                 let id = if y == min_y && dim.bedrock {
                     bedrock_id
                 } else {
                     match height - y {
                         d if d < depth_limit => {
-                            match ctx.materials.top_layer_block(terrain, wx, wz, y, height) {
-                                // Mixed terrains pick per block.
-                                Some("minecraft:grass_block") if d == 0 && underwater => {
-                                    blocks.id("minecraft:dirt")
+                            if let Some(ct) = custom_terrain {
+                                let sampled = ct.material.sample(wx, y, wz, ctx.world_seed);
+                                blocks.id(sampled)
+                            } else {
+                                match ctx.materials.top_layer_block(terrain, wx, wz, y, height) {
+                                    // Mixed terrains pick per block.
+                                    Some("minecraft:grass_block") if d == 0 && underwater => {
+                                        blocks.id("minecraft:dirt")
+                                    }
+                                    Some(block) => blocks.id(block),
+                                    None if d == 0 => top_id,
+                                    None => under_id,
                                 }
-                                Some(block) => blocks.id(block),
-                                None if d == 0 => top_id,
-                                None => under_id,
                             }
                         }
                         _ if deepslate_transition && is_deepslate(dim.seed, wx, y, wz) => {
@@ -223,6 +306,9 @@ pub fn build(
                         _ => subsurface_id,
                     }
                 };
+                if y == height {
+                    surface_id = id;
+                }
                 blocks.set(lx, y, lz, id);
             }
             if underwater {
@@ -236,12 +322,14 @@ pub fn build(
                 }
             } else if frost
                 && height + 1 < max_y
-                && top != "minecraft:water"
-                && top != "minecraft:lava"
+                && !matches!(
+                    blocks.name(surface_id),
+                    "minecraft:water" | "minecraft:lava"
+                )
             {
                 blocks.set(lx, height + 1, lz, snow_id);
             }
-            if !frost && !lava {
+            if !frost && !lava && custom_terrain.is_none() {
                 let depth = if underwater { water - height } else { 0 };
                 if let Some(plant) = ctx.materials.surface_plant(terrain, wx, wz, depth) {
                     place_plant(&mut blocks, lx, lz, height, max_y, plant);
@@ -260,7 +348,20 @@ pub fn build(
         chunk_z,
         min_y,
     );
+    crate::custom::ground_cover(
+        dim,
+        tile,
+        ctx,
+        &mut blocks,
+        &mut columns,
+        chunk_x,
+        chunk_z,
+        min_y,
+        max_y,
+    );
+    crate::custom::plants(tile, ctx, &mut blocks, &columns, chunk_x, chunk_z, max_y);
     crate::trees::place(dim, &mut blocks, chunk_x, chunk_z, max_y);
+    crate::custom::objects(dim, ctx, &mut blocks, chunk_x, chunk_z, min_y, max_y);
 
     if !problems.is_empty() {
         warnings.lock().unwrap().extend(problems);
@@ -330,12 +431,19 @@ fn is_deepslate(seed: u64, x: i32, y: i32, z: i32) -> bool {
     y < 0 || (y < 8 && hash01(seed ^ 0xdee5, x ^ (y << 20), z) < (8 - y) as f32 / 8.0)
 }
 
-/// WorldPainter's Biome layer value → biome id; "auto" columns use
-/// WorldPainter's automatic choice.
-fn resolve_biome(value: u8, column: biomes::Column, problems: &mut BTreeSet<String>) -> u8 {
+/// WorldPainter's Biome layer value → biome id; "auto" columns prefer a
+/// configured custom terrain's default biome before WorldPainter's automatic choice.
+fn resolve_biome(
+    value: u8,
+    custom_biome: Option<u8>,
+    column: biomes::Column,
+    problems: &mut BTreeSet<String>,
+) -> u8 {
     const PLAINS: u8 = 1;
     let id = if value == biomes::BIOME_AUTO {
-        biomes::auto_biome(column)
+        custom_biome
+            .filter(|&b| b != biomes::BIOME_AUTO)
+            .unwrap_or_else(|| biomes::auto_biome(column))
     } else {
         value
     };
@@ -348,20 +456,24 @@ fn resolve_biome(value: u8, column: biomes::Column, problems: &mut BTreeSet<Stri
     id
 }
 
-/// `minecraft:x[a=b,c=d]` → `{Name: "minecraft:x", Properties: {a: "b", c: "d"}}`.
-fn block_state(id: &str) -> Compound {
-    match id.split_once('[') {
-        None => compound! { "Name" => id },
-        Some((name, props)) => {
-            let mut properties = Compound::new();
-            for pair in props.trim_end_matches(']').split(',') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    properties.insert(k.trim().to_owned(), Tag::String(v.trim().to_owned()));
-                }
-            }
-            compound! { "Name" => name, "Properties" => properties }
+/// Converts a parsed [`BlockSpec`] into an Anvil `block_states` palette entry
+/// (`{Name: "...", Properties?: {...}}`).
+pub(crate) fn block_state_from_spec(spec: &BlockSpec) -> Compound {
+    if spec.properties.is_empty() {
+        compound! { "Name" => spec.name.as_str() }
+    } else {
+        let mut properties = Compound::new();
+        for (k, v) in &spec.properties {
+            properties.insert(k.clone(), Tag::String(v.clone()));
         }
+        compound! { "Name" => spec.name.as_str(), "Properties" => properties }
     }
+}
+
+/// `minecraft:x[a=b,c=d]` → `{Name: "minecraft:x", Properties: {a: "b", c: "d"}}`.
+#[cfg(test)]
+pub(crate) fn block_state(id: &str) -> Compound {
+    block_state_from_spec(&BlockSpec::parse(id))
 }
 
 fn bits_for(len: usize) -> u32 {
@@ -395,7 +507,12 @@ fn block_container(blocks: &Blocks, indices: &[u16]) -> Compound {
             })
         })
         .collect();
-    let palette = List::compounds(local.iter().map(|&g| block_state(blocks.name(g))).collect());
+    let palette = List::compounds(
+        local
+            .iter()
+            .map(|&g| block_state_from_spec(blocks.spec(g)))
+            .collect(),
+    );
     let mut c = compound! { "palette" => palette };
     if local.len() > 1 {
         let bits = bits_for(local.len()).max(4);
@@ -454,5 +571,30 @@ mod tests {
         assert_eq!(bits_for(2), 1);
         assert_eq!(bits_for(16), 4);
         assert_eq!(bits_for(17), 5);
+    }
+
+    #[test]
+    fn block_spec_palette_preserves_name_and_properties() {
+        let mut blocks = Blocks::new(0, 16);
+        // Equivalent specs with unsorted properties or omitted namespace deduplicate.
+        let a = blocks.id("oak_log[axis=y]");
+        let b = blocks.id_spec(&BlockSpec::parse("minecraft:oak_log[axis=y]"));
+        assert_eq!(a, b);
+        assert_eq!(blocks.name(a), "minecraft:oak_log");
+
+        let stairs_a = blocks.id("minecraft:oak_stairs[half=top,facing=east]");
+        let stairs_b = blocks.id("oak_stairs[facing=east,half=top]");
+        assert_eq!(stairs_a, stairs_b);
+
+        let nbt = block_state_from_spec(blocks.spec(stairs_a));
+        assert_eq!(nbt["Name"].as_str(), Some("minecraft:oak_stairs"));
+        let props = nbt["Properties"].as_compound().unwrap();
+        assert_eq!(props["facing"].as_str(), Some("east"));
+        assert_eq!(props["half"].as_str(), Some("top"));
+
+        // Plain blocks omit empty Properties compound.
+        let plain = block_state("minecraft:stone");
+        assert_eq!(plain["Name"].as_str(), Some("minecraft:stone"));
+        assert!(plain.get("Properties").is_none());
     }
 }

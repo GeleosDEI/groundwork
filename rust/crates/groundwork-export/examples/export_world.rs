@@ -18,10 +18,15 @@ fn main() {
         eprintln!("usage: export_world WORLD.gwork SAVE_DIR [--threads N] [--outside vanilla|void|ocean] [--version 1.21.11|1.21.1]");
         std::process::exit(2);
     }
-    let mut options = ExportOptions { overwrite: true, ..Default::default() };
+    let mut options = ExportOptions {
+        overwrite: true,
+        ..Default::default()
+    };
     let mut rest = args[3..].iter();
     while let Some(flag) = rest.next() {
-        let value = rest.next().unwrap_or_else(|| panic!("{flag} needs a value"));
+        let value = rest
+            .next()
+            .unwrap_or_else(|| panic!("{flag} needs a value"));
         match flag.as_str() {
             "--threads" => options.threads = Some(value.parse().expect("--threads takes a number")),
             "--outside" => {
@@ -32,21 +37,33 @@ fn main() {
                     other => panic!("unknown --outside {other}"),
                 }
             }
-            "--version" => options.version = McVersion::parse(value).expect("--version is 1.21.11 or 1.21.1"),
+            "--version" => {
+                options.version = McVersion::parse(value).expect("--version is 1.21.11 or 1.21.1")
+            }
             other => panic!("unknown option {other}"),
         }
     }
 
     let started = Instant::now();
     let world = groundwork_core::io::load(&args[1]).expect("load world");
-    let threads = options.threads.unwrap_or_else(groundwork_export::balanced_threads);
-    eprintln!("Exporting {:?} as Minecraft {} on {threads} threads to {}", world.name, options.version.name(), args[2]);
+    let threads = options
+        .threads
+        .unwrap_or_else(groundwork_export::balanced_threads);
+    eprintln!(
+        "Exporting {:?} as Minecraft {} on {threads} threads to {}",
+        world.name,
+        options.version.name(),
+        args[2]
+    );
     let last = AtomicUsize::new(0);
     let report = export_with_progress(&world, &args[2], &options, |done, total| {
         let pct = done * 100 / total;
         if pct >= last.load(Ordering::Relaxed) + 5 {
             last.store(pct, Ordering::Relaxed);
-            eprintln!("  {pct}% ({done}/{total} regions, {:.0}s)", started.elapsed().as_secs_f32());
+            eprintln!(
+                "  {pct}% ({done}/{total} regions, {:.0}s)",
+                started.elapsed().as_secs_f32()
+            );
         }
     })
     .expect("export");
