@@ -284,13 +284,13 @@ impl NewWorldForm {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::DragValue::new(&mut self.width)
-                                .range(1..=32)
+                                .range(1..=8000)
                                 .suffix(" tiles"),
                         );
                         ui.label("×");
                         ui.add(
                             egui::DragValue::new(&mut self.length)
-                                .range(1..=32)
+                                .range(1..=8000)
                                 .suffix(" tiles"),
                         );
                         ui.label(
