@@ -336,6 +336,7 @@ impl Server {
             "game_mode": format!("{:?}", world.game_mode),
             "allow_cheats": world.allow_cheats,
             "map_features": world.map_features,
+            "smooth_snow": world.smooth_snow,
             "file": self.path.as_ref().map(|p| p.display().to_string()),
             "imported_from": world.imported_from.as_ref().map(|p| p.display().to_string()),
             "unsaved_changes": self.dirty,
@@ -543,6 +544,10 @@ impl Server {
         }
         if let Some(v) = a.bool("map_features")? {
             world.map_features = v;
+        }
+        // Layered snow height interpolation for snowy/frosted columns on export.
+        if let Some(v) = a.bool("smooth_snow")? {
+            world.smooth_snow = v;
         }
         let dim = world.dimension_mut(DimensionKind::Overworld).unwrap();
         if let Some(block) = a.str("subsurface_block")? {
@@ -1020,6 +1025,7 @@ pub fn definitions() -> Vec<Value> {
                 "game_mode": { "type": "string", "enum": ["survival", "creative", "adventure", "spectator", "hardcore"] },
                 "allow_cheats": { "type": "boolean" },
                 "map_features": { "type": "boolean", "description": "Generate vanilla structures outside the painted area" },
+                "smooth_snow": { "type": "boolean", "description": "Export multi-layer snow blocks (1–8 layers) from fractional terrain heights on snowy and frosted columns" },
                 "subsurface_block": { "type": "string", "description": "Block below the top layer (default stone, with deepslate below y=0)" },
                 "top_layer_depth": { "type": "integer", "description": "Minimum depth of the terrain material (default 3)" },
                 "bedrock": { "type": "boolean", "description": "Bedrock floor at the bottom of the world" },
@@ -1823,5 +1829,54 @@ mod tests {
         assert!(backup_dir.join("level.dat").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn world_settings_smooth_snow() {
+        // Schema advertises smooth_snow on set_world_settings.
+        let defs = definitions();
+        let settings_def = defs
+            .iter()
+            .find(|t| t["name"] == "set_world_settings")
+            .expect("set_world_settings tool schema missing");
+        assert_eq!(
+            settings_def["inputSchema"]["properties"]["smooth_snow"]["type"],
+            "boolean"
+        );
+
+        let mut s = Server::default();
+        ok(
+            &mut s,
+            "create_world",
+            json!({ "name": "Snowy", "width_tiles": 1, "length_tiles": 1 }),
+        );
+        let info: Value = serde_json::from_str(
+            ok(&mut s, "world_info", json!({}))["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(info["smooth_snow"], false);
+
+        // Toggle smooth_snow on and off and confirm world_info stays in sync.
+        let updated: Value = serde_json::from_str(
+            ok(&mut s, "set_world_settings", json!({ "smooth_snow": true }))["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated["smooth_snow"], true);
+
+        let reverted: Value = serde_json::from_str(
+            ok(
+                &mut s,
+                "set_world_settings",
+                json!({ "smooth_snow": false }),
+            )["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reverted["smooth_snow"], false);
     }
 }
