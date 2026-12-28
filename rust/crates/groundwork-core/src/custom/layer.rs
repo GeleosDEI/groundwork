@@ -1,9 +1,11 @@
-//! Custom paintable layers: Objects, Ground Cover, and Plants.
+//! Custom paintable layers: Objects, Ground Cover, Plants, Caves/Tunnels, and Underground Ores.
 
+use crate::biomes::BIOME_AUTO;
 use crate::custom::material::MixedMaterial;
 use crate::custom::object::CustomObject;
 use crate::custom::plants::PlantEntry;
 use crate::layers::{DataSize, OverlayPattern, OverlayStyle};
+use crate::noise::splitmix64;
 use serde::{Deserialize, Serialize};
 
 /// Default sparsity denominator for [`CustomObjectLayer`], matching built-in tree layers.
@@ -74,12 +76,557 @@ pub struct PlantsLayer {
     pub clear_existing: bool,
 }
 
+/// How the ceiling elevation of a [`CaveLayer`] is computed relative to floor or terrain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CeilingMode {
+    /// Ceiling sits `ceiling_level` blocks above the computed floor height.
+    #[default]
+    FixedHeightAboveFloor,
+    /// Ceiling sits at absolute world Y `ceiling_level`.
+    FixedLevel,
+    /// Ceiling sits `ceiling_level` blocks below the terrain surface.
+    FixedDepth,
+    /// Ceiling mirrors terrain height around `ceiling_level` (`2 * ceiling_level - terrain_y`).
+    OppositeOfTerrain,
+}
+
+/// How the floor elevation of a [`CaveLayer`] is computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum FloorMode {
+    /// Floor sits at absolute world Y `floor_level`.
+    #[default]
+    FixedLevel,
+    /// Floor sits `floor_level` blocks below the terrain surface.
+    FixedDepth,
+    /// Floor mirrors terrain height around `floor_level` (`2 * floor_level - terrain_y`).
+    OppositeOfTerrain,
+}
+
+/// Multi-octave 2D Perlin noise settings used to roughen [`CaveLayer`] floors and ceilings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NoiseVariation {
+    /// Peak amplitude in blocks (`0` disables noise variation).
+    pub range: u32,
+    /// Horizontal wavelength scale as a percentage (`100.0` = default 20-block base wavelength).
+    pub scale: f32,
+    /// Roughness in `0..=10`; higher values add fractal octaves and high-frequency detail.
+    pub roughness: u32,
+}
+
+impl Default for NoiseVariation {
+    fn default() -> Self {
+        NoiseVariation {
+            range: 0,
+            scale: 100.0,
+            roughness: 0,
+        }
+    }
+}
+
+/// Block material placed inside the carved interior of a [`CaveLayer`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub enum CaveFillMode {
+    /// Fill carved space with `minecraft:cave_air` (default).
+    #[default]
+    CaveAir,
+    /// Fill carved space with `minecraft:air`.
+    Air,
+    /// Fill carved space with invisible `minecraft:light[level=0..=15]` blocks.
+    Light(u8),
+    /// Fill carved space with a custom [`MixedMaterial`].
+    Custom(MixedMaterial),
+}
+
+/// Custom cave/tunnel layer with configurable floor/ceiling profiles, noise, walls, and flooding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaveLayer {
+    pub id: String,
+    pub name: String,
+    pub colour: [u8; 3],
+    pub pattern: OverlayPattern,
+    pub ceiling_mode: CeilingMode,
+    pub ceiling_level: i32,
+    pub ceiling_min: i32,
+    pub ceiling_max: i32,
+    pub ceiling_variation: NoiseVariation,
+    pub ceiling_material: Option<MixedMaterial>,
+    pub floor_mode: FloorMode,
+    pub floor_level: i32,
+    pub floor_min: i32,
+    pub floor_max: i32,
+    pub floor_variation: NoiseVariation,
+    pub floor_material: Option<MixedMaterial>,
+    pub wall_bottom_width: u32,
+    pub wall_top_width: u32,
+    pub wall_material: Option<MixedMaterial>,
+    /// WorldPainter biome id applied inside the cave, or [`BIOME_AUTO`] (`255`) to leave unchanged.
+    pub biome: u8,
+    pub remove_water_or_lava: bool,
+    pub flood: bool,
+    pub flood_level: i32,
+    pub flood_with_lava: bool,
+    pub fill: CaveFillMode,
+}
+
+impl CaveLayer {
+    /// Creates a new [`CaveLayer`] with WorldPainter-style defaults.
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        CaveLayer {
+            id: id.into(),
+            name: name.into(),
+            colour: [0xe8, 0x20, 0x76],
+            pattern: OverlayPattern::DiagonalHatch,
+            ceiling_mode: CeilingMode::FixedHeightAboveFloor,
+            ceiling_level: 16,
+            ceiling_min: -64,
+            ceiling_max: 319,
+            ceiling_variation: NoiseVariation::default(),
+            ceiling_material: None,
+            floor_mode: FloorMode::FixedLevel,
+            floor_level: 32,
+            floor_min: -64,
+            floor_max: 319,
+            floor_variation: NoiseVariation::default(),
+            floor_material: None,
+            wall_bottom_width: 4,
+            wall_top_width: 4,
+            wall_material: None,
+            biome: BIOME_AUTO,
+            remove_water_or_lava: false,
+            flood: false,
+            flood_level: 62,
+            flood_with_lava: false,
+            fill: CaveFillMode::CaveAir,
+        }
+    }
+
+    /// Deterministically evaluates the inclusive `(floor_y, ceiling_y)` carved span at `(x, z)`.
+    ///
+    /// `edge_dist` is the horizontal distance (in blocks) inward from the nearest unpainted column.
+    /// Shared by both `groundwork-export` and the GUI cross-section preview so their geometry
+    /// matches identically.
+    pub fn eval_column(
+        &self,
+        x: i32,
+        z: i32,
+        terrain_y: i32,
+        edge_dist: f32,
+        seed: u64,
+    ) -> Option<(i32, i32)> {
+        const FLOOR_SEED_MIX: u64 = 0x464C_4F4F_525F_3031;
+        const CEIL_SEED_MIX: u64 = 0x4345_494C_494E_4732;
+
+        let base_floor = match self.floor_mode {
+            FloorMode::FixedLevel => self.floor_level as f64,
+            FloorMode::FixedDepth => (terrain_y - self.floor_level) as f64,
+            FloorMode::OppositeOfTerrain => (2 * self.floor_level - terrain_y) as f64,
+        };
+        let floor_noise = eval_noise_variation(&self.floor_variation, x, z, seed ^ FLOOR_SEED_MIX);
+        let (f_min, f_max) = (
+            self.floor_min.min(self.floor_max) as f64,
+            self.floor_min.max(self.floor_max) as f64,
+        );
+        let floor_y = (base_floor + floor_noise).clamp(f_min, f_max);
+
+        let base_ceiling = match self.ceiling_mode {
+            CeilingMode::FixedHeightAboveFloor => floor_y + self.ceiling_level as f64,
+            CeilingMode::FixedLevel => self.ceiling_level as f64,
+            CeilingMode::FixedDepth => (terrain_y - self.ceiling_level) as f64,
+            CeilingMode::OppositeOfTerrain => (2 * self.ceiling_level - terrain_y) as f64,
+        };
+        let ceiling_noise =
+            eval_noise_variation(&self.ceiling_variation, x, z, seed ^ CEIL_SEED_MIX);
+        let (c_min, c_max) = (
+            self.ceiling_min.min(self.ceiling_max) as f64,
+            self.ceiling_min.max(self.ceiling_max) as f64,
+        );
+        let ceiling_y = (base_ceiling + ceiling_noise).clamp(c_min, c_max);
+
+        if ceiling_y < floor_y {
+            return None;
+        }
+
+        let wb = self.wall_bottom_width as f64;
+        let wt = self.wall_top_width as f64;
+        let dist = edge_dist.max(0.0) as f64;
+
+        let (eff_floor, eff_ceiling) = if wb > 0.0 || wt > 0.0 {
+            if dist <= 0.0 {
+                return None;
+            }
+            // Split point where floor wall and ceiling arch meet at the painted boundary.
+            // Equal widths meet at the vertical midpoint; zero bottom width gives a flat floor
+            // with an arched ceiling, and zero top width gives a flat ceiling with a curved floor.
+            let ratio = wb / (wb + wt);
+            let mid = floor_y + (ceiling_y - floor_y) * ratio;
+
+            let arc_bottom = if wb > 0.0 && dist < wb {
+                let t = (dist / wb).clamp(0.0, 1.0);
+                (1.0 - (1.0 - t) * (1.0 - t)).sqrt()
+            } else {
+                1.0
+            };
+            let arc_top = if wt > 0.0 && dist < wt {
+                let t = (dist / wt).clamp(0.0, 1.0);
+                (1.0 - (1.0 - t) * (1.0 - t)).sqrt()
+            } else {
+                1.0
+            };
+
+            let ef = mid - (mid - floor_y) * arc_bottom;
+            let ec = mid + (ceiling_y - mid) * arc_top;
+            (ef, ec)
+        } else {
+            (floor_y, ceiling_y)
+        };
+
+        let floor_i = eff_floor.round() as i32;
+        let ceiling_i = eff_ceiling.round() as i32;
+        if floor_i <= ceiling_i {
+            Some((floor_i, ceiling_i))
+        } else {
+            None
+        }
+    }
+}
+
+/// Evaluates stateless multi-octave 2D Perlin noise for [`NoiseVariation`], returning an offset
+/// in `[-range, +range]`.
+fn eval_noise_variation(var: &NoiseVariation, x: i32, z: i32, seed: u64) -> f64 {
+    if var.range == 0 {
+        return 0.0;
+    }
+    let scale_pct = var.scale.max(1.0) as f64;
+    let wavelength = 20.0 * (scale_pct / 100.0);
+    let roughness = var.roughness.min(10);
+    let octaves = 1 + roughness.div_ceil(2);
+    let persistence = 0.45 + 0.03 * roughness as f64;
+
+    let nx = x as f64 / wavelength;
+    let nz = z as f64 / wavelength;
+    let n = stateless_fbm2(seed, nx, nz, octaves, persistence).clamp(-1.0, 1.0);
+    n * var.range as f64
+}
+
+fn stateless_fbm2(seed: u64, x: f64, z: f64, octaves: u32, persistence: f64) -> f64 {
+    let (mut sum, mut amp, mut freq, mut norm) = (0.0, 1.0, 1.0, 0.0);
+    for oct in 0..octaves {
+        let offset = oct as f64 * 37.13;
+        let oct_seed = splitmix64(seed ^ ((oct as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        sum += stateless_noise2(oct_seed, x * freq + offset, z * freq - offset) * amp;
+        norm += amp;
+        amp *= persistence;
+        freq *= 2.0;
+    }
+    if norm > 0.0 {
+        sum / norm
+    } else {
+        0.0
+    }
+}
+
+fn stateless_noise2(seed: u64, x: f64, z: f64) -> f64 {
+    let (xf, zf) = (x.floor(), z.floor());
+    let (xi, zi) = (xf as i32, zf as i32);
+    let (dx, dz) = (x - xf, z - zf);
+    let (u, v) = (fade2(dx), fade2(dz));
+
+    let corner = |ix: i32, iz: i32, gx: f64, gz: f64| -> f64 {
+        let h = splitmix64(
+            seed ^ (ix as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (iz as u32 as u64)
+                    .rotate_left(31)
+                    .wrapping_mul(0xBF58_476D_1CE4_E5B9),
+        ) as u8;
+        grad2(h, gx, gz)
+    };
+
+    let c00 = corner(xi, zi, dx, dz);
+    let c10 = corner(xi + 1, zi, dx - 1.0, dz);
+    let c01 = corner(xi, zi + 1, dx, dz - 1.0);
+    let c11 = corner(xi + 1, zi + 1, dx - 1.0, dz - 1.0);
+
+    let a = c00 + u * (c10 - c00);
+    let b = c01 + u * (c11 - c01);
+    a + v * (b - a)
+}
+
+#[inline]
+fn fade2(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[inline]
+fn grad2(hash: u8, x: f64, z: f64) -> f64 {
+    match hash & 7 {
+        0 => x + z,
+        1 => -x + z,
+        2 => x - z,
+        3 => -x - z,
+        4 => x,
+        5 => -x,
+        6 => z,
+        _ => -z,
+    }
+}
+
+/// Vertical probability profile for an [`OreEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum OreDistribution {
+    /// Uniform probability between `min_y` and `max_y`.
+    #[default]
+    Uniform,
+    /// Triangular distribution peaking halfway between `min_y` and `max_y`.
+    Triangle,
+}
+
+/// One configurable underground ore/mineral pocket entry in an [`OresLayer`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OreEntry {
+    /// Block state placed in stone or general subsurface (e.g. `"minecraft:iron_ore"`).
+    pub block: String,
+    /// Optional variant substituted when replacing deepslate (e.g. `"minecraft:deepslate_iron_ore"`).
+    pub deepslate_block: Option<String>,
+    /// Swatch colour used in UI editors and distribution charts.
+    pub colour: [u8; 3],
+    /// Relative frequency / abundance percentage (`0.0..=100.0`).
+    pub intensity: f32,
+    /// Random abundance variation percentage (`0.0..=50.0`).
+    pub variation: f32,
+    /// Approximate blocks per ore vein (`1..=64`).
+    pub vein_size: u32,
+    pub min_y: i32,
+    pub max_y: i32,
+    pub distribution: OreDistribution,
+}
+
+/// Custom underground ores/resources layer replacing or supplementing built-in Resources.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OresLayer {
+    pub id: String,
+    pub name: String,
+    pub colour: [u8; 3],
+    pub pattern: OverlayPattern,
+    pub entries: Vec<OreEntry>,
+}
+
+impl OresLayer {
+    /// Creates a new [`OresLayer`] pre-populated with Minecraft 1.21 vanilla Overworld ore rules.
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        OresLayer {
+            id: id.into(),
+            name: name.into(),
+            colour: [0xff, 0xb4, 0x14],
+            pattern: OverlayPattern::Stipple,
+            entries: vanilla_minecraft_ores(),
+        }
+    }
+
+    /// Returns authentic Minecraft 1.21 Overworld ore generation presets.
+    pub fn vanilla_minecraft_ores() -> Vec<OreEntry> {
+        vanilla_minecraft_ores()
+    }
+}
+
+/// Returns authentic Minecraft 1.21 Overworld ore generation rules with deepslate variants,
+/// vein sizes, vertical distributions, and distinct swatch colours.
+pub fn vanilla_minecraft_ores() -> Vec<OreEntry> {
+    vec![
+        // Coal: upper uniform (136..=320) and lower triangle (0..=192)
+        OreEntry {
+            block: "minecraft:coal_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_coal_ore".into()),
+            colour: [0x2e, 0x2e, 0x2e],
+            intensity: 12.0,
+            variation: 20.0,
+            vein_size: 17,
+            min_y: 136,
+            max_y: 320,
+            distribution: OreDistribution::Uniform,
+        },
+        OreEntry {
+            block: "minecraft:coal_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_coal_ore".into()),
+            colour: [0x3d, 0x3d, 0x3d],
+            intensity: 10.0,
+            variation: 20.0,
+            vein_size: 17,
+            min_y: 0,
+            max_y: 192,
+            distribution: OreDistribution::Triangle,
+        },
+        // Iron: upper triangle (80..=320), middle triangle (-24..=56), small uniform (-64..=72)
+        OreEntry {
+            block: "minecraft:iron_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_iron_ore".into()),
+            colour: [0xd8, 0xaf, 0x93],
+            intensity: 15.0,
+            variation: 20.0,
+            vein_size: 9,
+            min_y: 80,
+            max_y: 320,
+            distribution: OreDistribution::Triangle,
+        },
+        OreEntry {
+            block: "minecraft:iron_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_iron_ore".into()),
+            colour: [0xc7, 0x9c, 0x80],
+            intensity: 10.0,
+            variation: 20.0,
+            vein_size: 9,
+            min_y: -24,
+            max_y: 56,
+            distribution: OreDistribution::Triangle,
+        },
+        OreEntry {
+            block: "minecraft:iron_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_iron_ore".into()),
+            colour: [0xb5, 0x89, 0x6d],
+            intensity: 6.0,
+            variation: 15.0,
+            vein_size: 4,
+            min_y: -64,
+            max_y: 72,
+            distribution: OreDistribution::Uniform,
+        },
+        // Copper: triangle (-16..=112)
+        OreEntry {
+            block: "minecraft:copper_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_copper_ore".into()),
+            colour: [0xc7, 0x6f, 0x4b],
+            intensity: 12.0,
+            variation: 20.0,
+            vein_size: 10,
+            min_y: -16,
+            max_y: 112,
+            distribution: OreDistribution::Triangle,
+        },
+        // Gold: main triangle (-64..=32) and lower uniform (-64..=-48)
+        OreEntry {
+            block: "minecraft:gold_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_gold_ore".into()),
+            colour: [0xfc, 0xee, 0x4b],
+            intensity: 4.0,
+            variation: 20.0,
+            vein_size: 9,
+            min_y: -64,
+            max_y: 32,
+            distribution: OreDistribution::Triangle,
+        },
+        OreEntry {
+            block: "minecraft:gold_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_gold_ore".into()),
+            colour: [0xe3, 0xc8, 0x2e],
+            intensity: 1.5,
+            variation: 15.0,
+            vein_size: 9,
+            min_y: -64,
+            max_y: -48,
+            distribution: OreDistribution::Uniform,
+        },
+        // Redstone: uniform (-64..=15) and lower triangle (-64..=-32)
+        OreEntry {
+            block: "minecraft:redstone_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_redstone_ore".into()),
+            colour: [0xdc, 0x1e, 0x1e],
+            intensity: 4.0,
+            variation: 20.0,
+            vein_size: 8,
+            min_y: -64,
+            max_y: 15,
+            distribution: OreDistribution::Uniform,
+        },
+        OreEntry {
+            block: "minecraft:redstone_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_redstone_ore".into()),
+            colour: [0xb4, 0x14, 0x14],
+            intensity: 6.0,
+            variation: 20.0,
+            vein_size: 8,
+            min_y: -64,
+            max_y: -32,
+            distribution: OreDistribution::Triangle,
+        },
+        // Diamond: small, large, and buried triangles (-64..=16)
+        OreEntry {
+            block: "minecraft:diamond_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_diamond_ore".into()),
+            colour: [0x4a, 0xed, 0xd9],
+            intensity: 3.5,
+            variation: 15.0,
+            vein_size: 4,
+            min_y: -64,
+            max_y: 16,
+            distribution: OreDistribution::Triangle,
+        },
+        OreEntry {
+            block: "minecraft:diamond_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_diamond_ore".into()),
+            colour: [0x32, 0xd6, 0xc4],
+            intensity: 0.8,
+            variation: 25.0,
+            vein_size: 12,
+            min_y: -64,
+            max_y: 16,
+            distribution: OreDistribution::Triangle,
+        },
+        OreEntry {
+            block: "minecraft:diamond_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_diamond_ore".into()),
+            colour: [0x22, 0xba, 0xaa],
+            intensity: 2.0,
+            variation: 20.0,
+            vein_size: 8,
+            min_y: -64,
+            max_y: 16,
+            distribution: OreDistribution::Triangle,
+        },
+        // Lapis: triangle (-32..=32) and buried uniform (-64..=64)
+        OreEntry {
+            block: "minecraft:lapis_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_lapis_ore".into()),
+            colour: [0x24, 0x4c, 0xc7],
+            intensity: 2.5,
+            variation: 15.0,
+            vein_size: 7,
+            min_y: -32,
+            max_y: 32,
+            distribution: OreDistribution::Triangle,
+        },
+        OreEntry {
+            block: "minecraft:lapis_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_lapis_ore".into()),
+            colour: [0x1b, 0x3b, 0xa3],
+            intensity: 2.0,
+            variation: 15.0,
+            vein_size: 7,
+            min_y: -64,
+            max_y: 64,
+            distribution: OreDistribution::Uniform,
+        },
+        // Emerald: triangle (-16..=320)
+        OreEntry {
+            block: "minecraft:emerald_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_emerald_ore".into()),
+            colour: [0x17, 0xdd, 0x62],
+            intensity: 1.0,
+            variation: 25.0,
+            vein_size: 3,
+            min_y: -16,
+            max_y: 320,
+            distribution: OreDistribution::Triangle,
+        },
+    ]
+}
+
 /// User-defined layer stored in [`crate::World::custom_layers`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CustomLayer {
     Objects(CustomObjectLayer),
     GroundCover(GroundCoverLayer),
     Plants(PlantsLayer),
+    Cave(CaveLayer),
+    Ores(OresLayer),
 }
 
 impl CustomLayer {
@@ -88,6 +635,8 @@ impl CustomLayer {
             CustomLayer::Objects(l) => &l.id,
             CustomLayer::GroundCover(l) => &l.id,
             CustomLayer::Plants(l) => &l.id,
+            CustomLayer::Cave(l) => &l.id,
+            CustomLayer::Ores(l) => &l.id,
         }
     }
 
@@ -96,6 +645,8 @@ impl CustomLayer {
             CustomLayer::Objects(l) => &l.name,
             CustomLayer::GroundCover(l) => &l.name,
             CustomLayer::Plants(l) => &l.name,
+            CustomLayer::Cave(l) => &l.name,
+            CustomLayer::Ores(l) => &l.name,
         }
     }
 
@@ -104,6 +655,8 @@ impl CustomLayer {
             CustomLayer::Objects(l) => l.colour,
             CustomLayer::GroundCover(l) => l.colour,
             CustomLayer::Plants(l) => l.colour,
+            CustomLayer::Cave(l) => l.colour,
+            CustomLayer::Ores(l) => l.colour,
         }
     }
 
@@ -112,14 +665,19 @@ impl CustomLayer {
             CustomLayer::Objects(l) => l.pattern,
             CustomLayer::GroundCover(l) => l.pattern,
             CustomLayer::Plants(l) => l.pattern,
+            CustomLayer::Cave(l) => l.pattern,
+            CustomLayer::Ores(l) => l.pattern,
         }
     }
 
-    /// Tile storage precision: `Nibble` (0..=15 density) for Objects/Plants, `Bit` (on/off) for GroundCover.
+    /// Tile storage precision: `Nibble` (0..=15 density) for Objects/Plants/Ores,
+    /// `Bit` (on/off) for GroundCover/Cave.
     pub fn data_size(&self) -> DataSize {
         match self {
-            CustomLayer::Objects(_) | CustomLayer::Plants(_) => DataSize::Nibble,
-            CustomLayer::GroundCover(_) => DataSize::Bit,
+            CustomLayer::Objects(_) | CustomLayer::Plants(_) | CustomLayer::Ores(_) => {
+                DataSize::Nibble
+            }
+            CustomLayer::GroundCover(_) | CustomLayer::Cave(_) => DataSize::Bit,
         }
     }
 
@@ -143,6 +701,7 @@ mod tests {
     use crate::custom::{CustomTerrain, PlantEntry, PlantSpecies};
     use crate::dimension::{Dimension, DimensionKind};
     use crate::world::World;
+    use std::collections::HashSet;
 
     #[test]
     fn custom_layer_helpers_and_world_crud() {
@@ -203,7 +762,7 @@ mod tests {
             pattern: OverlayPattern::CrossHatch,
             plants: vec![PlantEntry {
                 species: PlantSpecies::Poppy,
-                weight: 100,
+                weight: 50,
                 min_growth: 0,
                 max_growth: 0,
             }],
@@ -211,8 +770,18 @@ mod tests {
         });
         assert_eq!(pl_layer.data_size(), DataSize::Nibble);
 
+        let cave_layer = CustomLayer::Cave(CaveLayer::new("grotto", "Crystal Grotto"));
+        assert_eq!(cave_layer.data_size(), DataSize::Bit);
+        assert_eq!(cave_layer.layer_key(), "custom:grotto");
+
+        let ores_layer = CustomLayer::Ores(OresLayer::new("deep_ores", "Deep Ores"));
+        assert_eq!(ores_layer.data_size(), DataSize::Nibble);
+        assert_eq!(ores_layer.layer_key(), "custom:deep_ores");
+
         assert!(world.add_custom_layer(obj_layer.clone()));
         assert!(!world.add_custom_layer(obj_layer)); // duplicate id rejected
+        assert!(world.add_custom_layer(cave_layer));
+        assert!(world.add_custom_layer(ores_layer));
         let mut updated = gc_layer.clone();
         if let CustomLayer::GroundCover(ref mut g) = updated {
             g.id = "trees".into();
@@ -220,5 +789,167 @@ mod tests {
         assert!(world.update_custom_layer(updated));
         assert_eq!(world.custom_layer("trees").unwrap().name(), "Snow Cap");
         assert!(!world.update_custom_layer(pl_layer));
+    }
+
+    #[test]
+    fn cave_layer_eval_column_all_modes_noise_and_walls() {
+        let mut cave = CaveLayer::new("tunnel", "Tunnel");
+        cave.wall_bottom_width = 0;
+        cave.wall_top_width = 0;
+
+        // Default: Floor FixedLevel 32, Ceiling FixedHeightAboveFloor 16 -> 32..=48.
+        assert_eq!(cave.eval_column(10, 20, 80, 10.0, 42), Some((32, 48)));
+
+        // Floor FixedDepth 20 below terrain 80 -> 60; Ceiling FixedLevel 70 -> 60..=70.
+        cave.floor_mode = FloorMode::FixedDepth;
+        cave.floor_level = 20;
+        cave.ceiling_mode = CeilingMode::FixedLevel;
+        cave.ceiling_level = 70;
+        assert_eq!(cave.eval_column(10, 20, 80, 10.0, 42), Some((60, 70)));
+
+        // Ceiling FixedDepth 10 below terrain 80 -> 70; if terrain drops to 50 -> floor 30, ceiling 40.
+        cave.ceiling_mode = CeilingMode::FixedDepth;
+        cave.ceiling_level = 10;
+        assert_eq!(cave.eval_column(0, 0, 50, 10.0, 42), Some((30, 40)));
+
+        // OppositeOfTerrain: floor level 40 with terrain 50 -> 2*40 - 50 = 30;
+        // ceiling level 50 with terrain 50 -> 2*50 - 50 = 50.
+        cave.floor_mode = FloorMode::OppositeOfTerrain;
+        cave.floor_level = 40;
+        cave.ceiling_mode = CeilingMode::OppositeOfTerrain;
+        cave.ceiling_level = 50;
+        assert_eq!(cave.eval_column(0, 0, 50, 10.0, 42), Some((30, 50)));
+        // When terrain rises to 65: floor = 15, ceiling = 35 (inverted!).
+        assert_eq!(cave.eval_column(0, 0, 65, 10.0, 42), Some((15, 35)));
+
+        // Inverted bounds where ceiling < floor returns None.
+        cave.floor_mode = FloorMode::FixedLevel;
+        cave.floor_level = 60;
+        cave.ceiling_mode = CeilingMode::FixedLevel;
+        cave.ceiling_level = 40;
+        assert_eq!(cave.eval_column(0, 0, 80, 10.0, 42), None);
+
+        // Min/max clamping.
+        cave.floor_level = 10;
+        cave.floor_min = 20;
+        cave.floor_max = 30;
+        cave.ceiling_level = 100;
+        cave.ceiling_min = 40;
+        cave.ceiling_max = 50;
+        assert_eq!(cave.eval_column(0, 0, 80, 10.0, 42), Some((20, 50)));
+
+        // Wall tapering: symmetric rounded tunnel.
+        let mut rounded = CaveLayer::new("rounded", "Rounded");
+        rounded.floor_level = 20;
+        rounded.ceiling_level = 20; // ceiling = 40
+        rounded.wall_bottom_width = 4;
+        rounded.wall_top_width = 4;
+        assert_eq!(rounded.eval_column(0, 0, 80, 0.0, 1), None);
+        let (f_edge, c_edge) = rounded.eval_column(0, 0, 80, 1.0, 1).unwrap();
+        let (f_mid, c_mid) = rounded.eval_column(0, 0, 80, 2.0, 1).unwrap();
+        let (f_full, c_full) = rounded.eval_column(0, 0, 80, 4.0, 1).unwrap();
+        assert_eq!((f_full, c_full), (20, 40));
+        assert!(
+            f_edge > f_mid && f_mid > f_full,
+            "{f_edge} > {f_mid} > {f_full}"
+        );
+        assert!(
+            c_edge < c_mid && c_mid < c_full,
+            "{c_edge} < {c_mid} < {c_full}"
+        );
+
+        // Flat floor + arched ceiling (wall_bottom_width = 0, wall_top_width = 4).
+        rounded.wall_bottom_width = 0;
+        rounded.wall_top_width = 4;
+        let (ff, fc) = rounded.eval_column(0, 0, 80, 1.0, 1).unwrap();
+        assert_eq!(ff, 20);
+        assert!(fc > 20 && fc < 40, "arched ceiling={fc}");
+
+        // Noise variation produces deterministic height variation within bounds.
+        let mut noisy = CaveLayer::new("noisy", "Noisy");
+        noisy.floor_level = 30;
+        noisy.ceiling_mode = CeilingMode::FixedLevel;
+        noisy.ceiling_level = 60;
+        noisy.wall_bottom_width = 0;
+        noisy.wall_top_width = 0;
+        noisy.floor_variation = NoiseVariation {
+            range: 8,
+            scale: 100.0,
+            roughness: 5,
+        };
+        noisy.ceiling_variation = NoiseVariation {
+            range: 6,
+            scale: 80.0,
+            roughness: 3,
+        };
+        let mut floors = HashSet::new();
+        let mut ceilings = HashSet::new();
+        for x in 0..64 {
+            let a = noisy.eval_column(x * 3, x * 2, 100, 10.0, 777).unwrap();
+            let b = noisy.eval_column(x * 3, x * 2, 100, 10.0, 777).unwrap();
+            assert_eq!(a, b);
+            assert!((22..=38).contains(&a.0), "floor out of range: {}", a.0);
+            assert!((54..=66).contains(&a.1), "ceiling out of range: {}", a.1);
+            floors.insert(a.0);
+            ceilings.insert(a.1);
+        }
+        assert!(floors.len() > 3, "expected varied floors: {floors:?}");
+        assert!(ceilings.len() > 3, "expected varied ceilings: {ceilings:?}");
+    }
+
+    #[test]
+    fn vanilla_minecraft_ores_covers_all_1_21_rules() {
+        let ores = vanilla_minecraft_ores();
+        assert_eq!(ores.len(), 16);
+
+        let mut colours = HashSet::new();
+        for entry in &ores {
+            assert!(entry.block.starts_with("minecraft:"));
+            assert!(
+                entry
+                    .deepslate_block
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with("minecraft:deepslate_")),
+                "missing deepslate variant for {}",
+                entry.block
+            );
+            assert!((0.0..=100.0).contains(&entry.intensity));
+            assert!((0.0..=50.0).contains(&entry.variation));
+            assert!((1..=64).contains(&entry.vein_size));
+            assert!(entry.min_y <= entry.max_y);
+            assert!(
+                colours.insert(entry.colour),
+                "duplicate swatch colour {:?} for {}",
+                entry.colour,
+                entry.block
+            );
+        }
+
+        let count_of = |block: &str| ores.iter().filter(|e| e.block == block).count();
+        assert_eq!(count_of("minecraft:coal_ore"), 2);
+        assert_eq!(count_of("minecraft:iron_ore"), 3);
+        assert_eq!(count_of("minecraft:copper_ore"), 1);
+        assert_eq!(count_of("minecraft:gold_ore"), 2);
+        assert_eq!(count_of("minecraft:redstone_ore"), 2);
+        assert_eq!(count_of("minecraft:diamond_ore"), 3);
+        assert_eq!(count_of("minecraft:lapis_ore"), 2);
+        assert_eq!(count_of("minecraft:emerald_ore"), 1);
+
+        // Verify key Y-bounds and distribution shapes.
+        assert!(ores.iter().any(|e| e.block == "minecraft:coal_ore"
+            && e.min_y == 136
+            && e.max_y == 320
+            && e.distribution == OreDistribution::Uniform));
+        assert!(ores.iter().any(|e| e.block == "minecraft:diamond_ore"
+            && e.min_y == -64
+            && e.max_y == 16
+            && e.distribution == OreDistribution::Triangle));
+        assert!(ores.iter().any(|e| e.block == "minecraft:emerald_ore"
+            && e.min_y == -16
+            && e.max_y == 320
+            && e.distribution == OreDistribution::Triangle));
+
+        let layer = OresLayer::new("vanilla", "Vanilla Ores");
+        assert_eq!(layer.entries, ores);
     }
 }

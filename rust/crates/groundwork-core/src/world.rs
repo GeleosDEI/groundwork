@@ -40,10 +40,12 @@ pub struct World {
     dimensions: Vec<Dimension>,
     /// User-defined custom terrain materials bound to `Terrain::Custom1..=Custom96`.
     pub custom_terrains: Vec<CustomTerrain>,
-    /// User-defined paintable custom layers (Objects, GroundCover, Plants).
+    /// User-defined paintable custom layers (Objects, GroundCover, Plants, Cave, Ores).
     pub custom_layers: Vec<CustomLayer>,
     /// Source Minecraft save directory when this world was imported from an existing map.
     pub imported_from: Option<PathBuf>,
+    /// Whether Frost exports graduated snow layers (`minecraft:snow[layers=1..=8]`) matching sub-block heights.
+    pub smooth_snow: bool,
 }
 
 impl World {
@@ -70,7 +72,7 @@ impl World {
         )
     }
 
-    /// Reassembles a world from saved v3 parts (before `imported_from` existed).
+    /// Reassembles a world from saved v3 parts (before `imported_from` and `smooth_snow`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_v3(
         name: String,
@@ -83,6 +85,34 @@ impl World {
         custom_terrains: Vec<CustomTerrain>,
         custom_layers: Vec<CustomLayer>,
     ) -> Self {
+        Self::from_v4(
+            name,
+            seed,
+            spawn,
+            game_mode,
+            allow_cheats,
+            map_features,
+            dimensions,
+            custom_terrains,
+            custom_layers,
+            None,
+        )
+    }
+
+    /// Reassembles a world from saved v4 parts (before `smooth_snow` existed).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_v4(
+        name: String,
+        seed: u64,
+        spawn: (i32, i32),
+        game_mode: GameMode,
+        allow_cheats: bool,
+        map_features: bool,
+        dimensions: Vec<Dimension>,
+        custom_terrains: Vec<CustomTerrain>,
+        custom_layers: Vec<CustomLayer>,
+        imported_from: Option<PathBuf>,
+    ) -> Self {
         World {
             name,
             seed,
@@ -93,7 +123,8 @@ impl World {
             dimensions,
             custom_terrains,
             custom_layers,
-            imported_from: None,
+            imported_from,
+            smooth_snow: false,
         }
     }
 
@@ -110,6 +141,7 @@ impl World {
             custom_terrains: Vec::new(),
             custom_layers: Vec::new(),
             imported_from: None,
+            smooth_snow: false,
         }
     }
 

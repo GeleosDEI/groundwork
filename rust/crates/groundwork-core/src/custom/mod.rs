@@ -6,9 +6,13 @@ pub mod object;
 pub mod plants;
 
 pub use layer::{
-    CustomLayer, CustomObjectLayer, EdgeShape, GroundCoverLayer, PlantsLayer,
-    DEFAULT_OBJECT_SPARSITY,
+    vanilla_minecraft_ores, CaveFillMode, CaveLayer, CeilingMode, CustomLayer, CustomObjectLayer,
+    EdgeShape, FloorMode, GroundCoverLayer, NoiseVariation, OreDistribution, OreEntry, OresLayer,
+    PlantsLayer, DEFAULT_OBJECT_SPARSITY,
 };
 pub use material::{BlockSpec, CustomTerrain, MaterialMode, MaterialRow, MixedMaterial};
-pub use object::{CustomObject, ObjectBlock, ObjectError};
+pub use object::{
+    CollideMode, CustomObject, LeafDecayMode, ObjectBlock, ObjectError, ObjectPlacement,
+    ReplaceUnderground, WaterlogMode,
+};
 pub use plants::{PlantEntry, PlantKind, PlantSpecies};

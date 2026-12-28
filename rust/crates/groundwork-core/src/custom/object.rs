@@ -1,4 +1,4 @@
-//! Custom object definitions and loaders for `.nbt`, `.schem`, `.schematic`, `.bo2`, and `.bo3`.
+//! Custom object definitions and loaders for `.nbt`, `.schem`, `.schematic`, `.litematic`, `.bo2`, and `.bo3`.
 
 use crate::custom::material::BlockSpec;
 use groundwork_nbt::{Compound, Tag};
@@ -53,6 +53,62 @@ pub struct ObjectBlock {
     pub block: String,
 }
 
+/// Vertical placement anchor mode for a [`CustomObject`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ObjectPlacement {
+    /// Place relative to the terrain surface height plus `height_offset`.
+    #[default]
+    RelativeToTerrain,
+    /// Place at an absolute world Y level given by `height_offset`.
+    FixedHeight,
+}
+
+/// Collision check mode used before placing a [`CustomObject`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CollideMode {
+    /// Reject placement if any solid block in the object overlaps an existing solid block.
+    #[default]
+    SolidBlocks,
+    /// Reject placement if any non-air block in the object overlaps an existing non-air block.
+    AllBlocks,
+    /// Disable collision checks and place unconditionally.
+    None,
+}
+
+/// Rule controlling whether underground blocks of a [`CustomObject`] overwrite existing terrain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ReplaceUnderground {
+    /// Always replace existing underground blocks.
+    #[default]
+    Always,
+    /// Only replace existing underground blocks when the object block is solid.
+    IfSolid,
+    /// Never overwrite existing solid underground terrain.
+    Never,
+}
+
+/// Controls the `persistent` property on leaf blocks inside a [`CustomObject`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LeafDecayMode {
+    /// Keep leaf block states exactly as exported from the source file.
+    #[default]
+    AsExported,
+    /// Force `persistent=true` so leaves never decay.
+    Persist,
+    /// Force `persistent=false` so unsupported leaves decay naturally.
+    Decay,
+}
+
+/// Controls how `waterlogged` properties are handled when placing a [`CustomObject`] underwater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum WaterlogMode {
+    /// Automatically waterlog compatible blocks when placed inside water.
+    #[default]
+    Managed,
+    /// Keep `waterlogged` states exactly as exported from the source file.
+    AsExported,
+}
+
 /// A placeable 3D structure (tree, rock, ruin, building) embedded directly in `.gwork` worlds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CustomObject {
@@ -69,6 +125,62 @@ pub struct CustomObject {
     pub place_on_land: bool,
     pub place_on_water: bool,
     pub extend_foundation: bool,
+    /// Vertical placement anchor mode (relative to terrain or fixed Y level).
+    pub placement: ObjectPlacement,
+    /// Vertical offset (relative shift or absolute Y level depending on `placement`).
+    pub height_offset: i32,
+    /// Maximum random vertical variation (`±random_y_variation`) applied per placement.
+    pub random_y_variation: u32,
+    /// Allow spawning suspended in air (e.g. floating islands or clouds).
+    pub place_on_air: bool,
+    /// Allow spawning on the submerged floor beneath water.
+    pub place_under_water: bool,
+    /// Allow spawning on top of a lava surface.
+    pub place_on_lava: bool,
+    /// Allow spawning on the submerged floor beneath lava.
+    pub place_under_lava: bool,
+    /// Whether fluid blocks count as collisions during placement checks.
+    pub collide_with_fluids: bool,
+    /// Collision check strictness against existing world blocks.
+    pub collide_mode: CollideMode,
+    /// Rule for overwriting solid blocks below the surface.
+    pub replace_underground: ReplaceUnderground,
+    /// Policy for leaf `persistent` state on exported leaf blocks.
+    pub leaf_decay: LeafDecayMode,
+    /// Policy for `waterlogged` properties when placed in water.
+    pub waterlogging: WaterlogMode,
+    /// Optional block id (e.g. `"minecraft:sponge"`) that carves air instead of placing itself.
+    pub replace_with_air: Option<String>,
+}
+
+impl Default for CustomObject {
+    fn default() -> Self {
+        CustomObject {
+            name: String::new(),
+            dimensions: [0, 0, 0],
+            offset: [0, 0, 0],
+            blocks: Vec::new(),
+            frequency: 100,
+            random_rotation: true,
+            random_mirror: true,
+            place_on_land: true,
+            place_on_water: false,
+            extend_foundation: false,
+            placement: ObjectPlacement::RelativeToTerrain,
+            height_offset: 0,
+            random_y_variation: 0,
+            place_on_air: false,
+            place_under_water: false,
+            place_on_lava: false,
+            place_under_lava: false,
+            collide_with_fluids: true,
+            collide_mode: CollideMode::SolidBlocks,
+            replace_underground: ReplaceUnderground::Always,
+            leaf_decay: LeafDecayMode::AsExported,
+            waterlogging: WaterlogMode::Managed,
+            replace_with_air: None,
+        }
+    }
 }
 
 impl CustomObject {
@@ -83,17 +195,40 @@ impl CustomObject {
             dimensions,
             offset,
             blocks,
-            frequency: 100,
-            random_rotation: true,
-            random_mirror: true,
-            place_on_land: true,
-            place_on_water: false,
-            extend_foundation: false,
+            ..CustomObject::default()
         }
     }
 
+    /// Computes the bounding box of `blocks`, centers X and Z, and places the lowest block at `dy = 0`
+    /// (matching WorldPainter's "Auto" offset button).
+    pub fn auto_offset(&mut self) {
+        let Some(first) = self.blocks.first() else {
+            self.offset = [0, 0, 0];
+            return;
+        };
+        let (mut min_x, mut max_x) = (first.dx, first.dx);
+        let mut min_y = first.dy;
+        let (mut min_z, mut max_z) = (first.dz, first.dz);
+        for b in &self.blocks[1..] {
+            min_x = min_x.min(b.dx);
+            max_x = max_x.max(b.dx);
+            min_y = min_y.min(b.dy);
+            min_z = min_z.min(b.dz);
+            max_z = max_z.max(b.dz);
+        }
+        let ox = -((min_x as i64 + max_x as i64) / 2) as i32;
+        let oy = -min_y;
+        let oz = -((min_z as i64 + max_z as i64) / 2) as i32;
+        self.offset = [ox, oy, oz];
+    }
+
+    /// Resets the origin offset to `[0, 0, 0]`.
+    pub fn zero_offset(&mut self) {
+        self.offset = [0, 0, 0];
+    }
+
     /// Loads a custom object from disk, dispatching by file extension
-    /// (`.nbt`, `.schem`, `.schematic`, `.bo2`, `.bo3`).
+    /// (`.nbt`, `.schem`, `.schematic`, `.litematic`, `.bo2`, `.bo3`).
     pub fn load_file(path: impl AsRef<Path>) -> Result<Self, ObjectError> {
         let path = path.as_ref();
         let ext = path
@@ -111,6 +246,7 @@ impl CustomObject {
             "nbt" => Self::from_nbt_bytes(name, &bytes),
             "schem" => Self::from_schem_bytes(name, &bytes),
             "schematic" => Self::from_schematic_bytes(name, &bytes),
+            "litematic" => Self::from_litematic_bytes(name, &bytes),
             "bo2" => Self::from_bo2_str(name, &String::from_utf8_lossy(&bytes)),
             "bo3" => Self::from_bo3_str(name, &String::from_utf8_lossy(&bytes)),
             other => Err(ObjectError::UnsupportedExtension(other.to_owned())),
@@ -388,6 +524,168 @@ impl CustomObject {
         ))
     }
 
+    /// Parses a Litematica `.litematic` file (gzip-compressed NBT with one or more `Regions`).
+    pub fn from_litematic_bytes(
+        name: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<Self, ObjectError> {
+        let (_, root) = groundwork_nbt::from_bytes(bytes)?;
+        let regions = root
+            .get("Regions")
+            .and_then(Tag::as_compound)
+            .ok_or_else(|| ObjectError::Format("litematic missing 'Regions' compound".into()))?;
+
+        let mut blocks = Vec::new();
+
+        for (region_name, region_tag) in regions {
+            let region = region_tag.as_compound().ok_or_else(|| {
+                ObjectError::Format(format!(
+                    "litematic region '{region_name}' is not a compound"
+                ))
+            })?;
+
+            let [px, py, pz] = read_xyz_compound(region, "Position")?;
+            let [sx, sy, sz] = read_xyz_compound(region, "Size")?;
+            if sx == 0 || sy == 0 || sz == 0 {
+                continue;
+            }
+
+            let abs_w = sx.unsigned_abs() as usize;
+            let abs_h = sy.unsigned_abs() as usize;
+            let abs_l = sz.unsigned_abs() as usize;
+
+            // Litematica stores BlockStates indexed 0..abs(size) from the minimum corner:
+            // when a size component is negative, the region spans `pos + size + 1 ..= pos`.
+            let origin_x = if sx >= 0 { px } else { px + sx + 1 };
+            let origin_y = if sy >= 0 { py } else { py + sy + 1 };
+            let origin_z = if sz >= 0 { pz } else { pz + sz + 1 };
+
+            let palette_list = region
+                .get("BlockStatePalette")
+                .and_then(Tag::as_list)
+                .ok_or_else(|| {
+                    ObjectError::Format(format!(
+                        "litematic region '{region_name}' missing 'BlockStatePalette'"
+                    ))
+                })?;
+
+            let mut palette = Vec::with_capacity(palette_list.items.len());
+            for entry in &palette_list.items {
+                let comp = entry.as_compound().ok_or_else(|| {
+                    ObjectError::Format("litematic palette entry is not a compound".into())
+                })?;
+                let block_name = comp.get("Name").and_then(Tag::as_str).ok_or_else(|| {
+                    ObjectError::Format("litematic palette entry missing 'Name'".into())
+                })?;
+                let mut spec = BlockSpec::parse(block_name);
+                if let Some(props) = comp.get("Properties").and_then(Tag::as_compound) {
+                    let mut pairs: Vec<(String, String)> = props
+                        .iter()
+                        .filter_map(|(k, v)| tag_as_prop_string(v).map(|val| (k.clone(), val)))
+                        .collect();
+                    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                    spec.properties = pairs;
+                }
+                palette.push(spec);
+            }
+
+            if palette.is_empty() {
+                continue;
+            }
+
+            let longs = match region.get("BlockStates") {
+                Some(Tag::LongArray(arr)) => arr,
+                _ => {
+                    return Err(ObjectError::Format(format!(
+                        "litematic region '{region_name}' missing 'BlockStates' long array"
+                    )))
+                }
+            };
+
+            // Litematica tightly bit-packs palette indices across 64-bit longs (minimum 2 bits).
+            let bits = (usize::BITS - palette.len().saturating_sub(1).leading_zeros()) as usize;
+            let bits = bits.max(2);
+            if bits >= 64 {
+                return Err(ObjectError::Format(format!(
+                    "litematic palette too large ({} entries)",
+                    palette.len()
+                )));
+            }
+            let mask: u64 = (1u64 << bits) - 1;
+
+            let total = abs_w
+                .checked_mul(abs_h)
+                .and_then(|v| v.checked_mul(abs_l))
+                .ok_or_else(|| ObjectError::Format("litematic region volume overflow".into()))?;
+            let required_longs = total
+                .checked_mul(bits)
+                .ok_or_else(|| ObjectError::Format("litematic bit length overflow".into()))?
+                .div_ceil(64);
+            if longs.len() < required_longs {
+                return Err(ObjectError::Format(format!(
+                    "litematic region '{region_name}' BlockStates too short ({} longs, need {required_longs})",
+                    longs.len()
+                )));
+            }
+
+            for ly in 0..abs_h {
+                for lz in 0..abs_l {
+                    let row_base = (ly * abs_l + lz) * abs_w;
+                    for lx in 0..abs_w {
+                        let index = row_base + lx;
+                        let bit_idx = index * bits;
+                        let start_long = bit_idx / 64;
+                        let start_bit = bit_idx % 64;
+                        let end_long = (bit_idx + bits - 1) / 64;
+
+                        let state_id = if start_long == end_long {
+                            ((longs[start_long] as u64) >> start_bit) & mask
+                        } else {
+                            let lo = (longs[start_long] as u64) >> start_bit;
+                            let hi = (longs[end_long] as u64) << (64 - start_bit);
+                            (lo | hi) & mask
+                        } as usize;
+
+                        let Some(spec) = palette.get(state_id) else {
+                            continue;
+                        };
+                        if is_air_block(&spec.name) {
+                            continue;
+                        }
+                        blocks.push(ObjectBlock {
+                            dx: origin_x + lx as i32,
+                            dy: origin_y + ly as i32,
+                            dz: origin_z + lz as i32,
+                            block: spec.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Normalize minimum coordinate across all regions to (0, 0, 0).
+        if let Some(first) = blocks.first() {
+            let (mut min_x, mut min_y, mut min_z) = (first.dx, first.dy, first.dz);
+            for b in &blocks[1..] {
+                min_x = min_x.min(b.dx);
+                min_y = min_y.min(b.dy);
+                min_z = min_z.min(b.dz);
+            }
+            if min_x != 0 || min_y != 0 || min_z != 0 {
+                for b in &mut blocks {
+                    b.dx -= min_x;
+                    b.dy -= min_y;
+                    b.dz -= min_z;
+                }
+            }
+        }
+
+        let dimensions = bounds_dimensions(&blocks);
+        let mut obj = Self::default_with_blocks(name, dimensions, [0, 0, 0], blocks);
+        obj.auto_offset();
+        Ok(obj)
+    }
+
     /// Parses a TerrainControl `.bo2` text object (`[DATA]` lines: `x,z,y:blockId[.data]`).
     pub fn from_bo2_str(name: impl Into<String>, text: &str) -> Result<Self, ObjectError> {
         let mut in_data = false;
@@ -537,6 +835,29 @@ fn read_dim(root: &Compound, key: &str) -> Result<u32, ObjectError> {
         )));
     }
     Ok(v as u32)
+}
+
+fn read_xyz_compound(parent: &Compound, key: &str) -> Result<[i32; 3], ObjectError> {
+    let comp = parent
+        .get(key)
+        .and_then(Tag::as_compound)
+        .ok_or_else(|| ObjectError::Format(format!("litematic region missing '{key}'")))?;
+    let x = comp
+        .get("x")
+        .and_then(Tag::as_i64)
+        .ok_or_else(|| ObjectError::Format(format!("litematic '{key}' missing 'x'")))?
+        as i32;
+    let y = comp
+        .get("y")
+        .and_then(Tag::as_i64)
+        .ok_or_else(|| ObjectError::Format(format!("litematic '{key}' missing 'y'")))?
+        as i32;
+    let z = comp
+        .get("z")
+        .and_then(Tag::as_i64)
+        .ok_or_else(|| ObjectError::Format(format!("litematic '{key}' missing 'z'")))?
+        as i32;
+    Ok([x, y, z])
 }
 
 fn read_schem_offset(root: &Compound, width: u32, length: u32) -> [i32; 3] {
@@ -1353,5 +1674,232 @@ B(2,0,-1,minecraft:oak_stairs[facing=east,half=bottom])
             Err(ObjectError::UnsupportedExtension(ext)) if ext == "txt"
         ));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn auto_offset_and_zero_offset_behave_as_expected() {
+        let mut obj = CustomObject {
+            name: "pillar".into(),
+            dimensions: [5, 3, 3],
+            offset: [9, 9, 9],
+            blocks: vec![
+                ObjectBlock {
+                    dx: 2,
+                    dy: 4,
+                    dz: -1,
+                    block: "minecraft:stone".into(),
+                },
+                ObjectBlock {
+                    dx: 6,
+                    dy: 6,
+                    dz: 1,
+                    block: "minecraft:stone".into(),
+                },
+            ],
+            ..CustomObject::default()
+        };
+
+        // X: -(2 + 6)/2 = -4; Y: -4; Z: -(-1 + 1)/2 = 0.
+        obj.auto_offset();
+        assert_eq!(obj.offset, [-4, -4, 0]);
+        let shifted = obj.rotated_blocks(0, false);
+        assert_eq!((shifted[0].0, shifted[0].1, shifted[0].2), (-2, 0, -1));
+        assert_eq!((shifted[1].0, shifted[1].1, shifted[1].2), (2, 2, 1));
+
+        obj.zero_offset();
+        assert_eq!(obj.offset, [0, 0, 0]);
+
+        // Empty object resets to [0, 0, 0].
+        obj.blocks.clear();
+        obj.offset = [3, 4, 5];
+        obj.auto_offset();
+        assert_eq!(obj.offset, [0, 0, 0]);
+    }
+
+    /// Helper that tightly packs palette indices into Litematica 64-bit longs across word boundaries.
+    fn pack_litematic_states(indices: &[usize], bits: usize) -> Vec<i64> {
+        let num_longs = (indices.len() * bits).div_ceil(64).max(1);
+        let mut longs = vec![0u64; num_longs];
+        let mask = (1u64 << bits) - 1;
+        for (i, &val) in indices.iter().enumerate() {
+            let bit_idx = i * bits;
+            let start_long = bit_idx / 64;
+            let start_bit = bit_idx % 64;
+            let end_long = (bit_idx + bits - 1) / 64;
+            let v = (val as u64) & mask;
+            longs[start_long] |= v << start_bit;
+            if end_long != start_long {
+                longs[end_long] |= v >> (64 - start_bit);
+            }
+        }
+        longs.into_iter().map(|v| v as i64).collect()
+    }
+
+    #[test]
+    fn parses_litematic_2bit_positive_negative_and_multi_region() {
+        // Region A: positive size (2, 2, 1) at Position (10, 5, 20), 2-bit palette (3 entries).
+        // Linear index = (ly * abs_l + lz) * abs_w + lx:
+        //   (0,0,0)=air(0), (1,0,0)=oak_log(1), (0,1,0)=cave_air(2), (1,1,0)=oak_stairs(3)
+        let palette_a = List::compounds(vec![
+            compound! { "Name" => "minecraft:air" },
+            compound! {
+                "Name" => "minecraft:oak_log",
+                "Properties" => compound! { "axis" => "y" },
+            },
+            compound! { "Name" => "minecraft:cave_air" },
+            compound! {
+                "Name" => "minecraft:oak_stairs",
+                "Properties" => compound! { "facing" => "east", "half" => "bottom" },
+            },
+        ]);
+        let states_a = pack_litematic_states(&[0, 1, 2, 3], 2);
+        let region_a = compound! {
+            "Position" => compound! { "x" => 10i32, "y" => 5i32, "z" => 20i32 },
+            "Size" => compound! { "x" => 2i32, "y" => 2i32, "z" => 1i32 },
+            "BlockStatePalette" => palette_a,
+            "BlockStates" => states_a,
+        };
+
+        // Region B: negative Size (-3, 1, -2) at Position (10, 5, 20).
+        // Spans x = 10 + (-3) + 1 ..= 10 => 8..=10, y = 5, z = 20 + (-2) + 1 ..= 20 => 19..=20.
+        // abs_w = 3, abs_h = 1, abs_l = 2 -> 6 blocks:
+        //   lx=0,lz=0 -> world (8,5,19) = stone(1)
+        //   lx=2,lz=1 -> world (10,5,20) = gold_block(2)
+        let palette_b = List::compounds(vec![
+            compound! { "Name" => "minecraft:air" },
+            compound! { "Name" => "minecraft:stone" },
+            compound! { "Name" => "minecraft:gold_block" },
+        ]);
+        // idx = (ly * 2 + lz) * 3 + lx: (0,0,0)=0, (2,0,1)=1*3+2=5
+        let states_b = pack_litematic_states(&[1, 0, 0, 0, 0, 2], 2);
+        let region_b = compound! {
+            "Position" => compound! { "x" => 10i32, "y" => 5i32, "z" => 20i32 },
+            "Size" => compound! { "x" => -3i32, "y" => 1i32, "z" => -2i32 },
+            "BlockStatePalette" => palette_b,
+            "BlockStates" => states_b,
+        };
+
+        let root = compound! {
+            "Version" => 6i32,
+            "Regions" => compound! {
+                "Main" => region_a,
+                "Extension" => region_b,
+            },
+        };
+        let bytes = to_bytes("", &root, Compression::Gzip).unwrap();
+
+        // Also test CustomObject::load_file dispatch for `.litematic`.
+        let dir = std::env::temp_dir().join(format!("groundwork-lite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("house.litematic");
+        std::fs::write(&path, &bytes).unwrap();
+        let obj = CustomObject::load_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(obj.name, "house");
+        // World positions before normalization:
+        //   oak_log:    (11, 5, 20)
+        //   oak_stairs: (11, 6, 20)
+        //   stone:      ( 8, 5, 19)
+        //   gold_block: (10, 5, 20)
+        // Min corner across regions: (8, 5, 19); Max corner: (11, 6, 20) -> dims [4, 2, 2].
+        assert_eq!(obj.dimensions, [4, 2, 2]);
+        // auto_offset on [0..=3, 0..=1, 0..=1] -> [-(0+3)/2, 0, -(0+1)/2] = [-1, 0, 0].
+        assert_eq!(obj.offset, [-1, 0, 0]);
+        assert_eq!(obj.blocks.len(), 4);
+        assert!(obj.blocks.contains(&ObjectBlock {
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            block: "minecraft:stone".into(),
+        }));
+        assert!(obj.blocks.contains(&ObjectBlock {
+            dx: 2,
+            dy: 0,
+            dz: 1,
+            block: "minecraft:gold_block".into(),
+        }));
+        assert!(obj.blocks.contains(&ObjectBlock {
+            dx: 3,
+            dy: 0,
+            dz: 1,
+            block: "minecraft:oak_log[axis=y]".into(),
+        }));
+        assert!(obj.blocks.contains(&ObjectBlock {
+            dx: 3,
+            dy: 1,
+            dz: 1,
+            block: "minecraft:oak_stairs[facing=east,half=bottom]".into(),
+        }));
+    }
+
+    #[test]
+    fn parses_litematic_5bit_spanning_word_boundaries() {
+        // 20-entry palette -> ceil(log2(20)) = 5 bits per entry.
+        // 30 blocks -> 150 bits across 3 u64 longs; entries 12 (bits 60..65) and 25 (bits 125..130)
+        // straddle 64-bit word boundaries.
+        let mut palette_entries = vec![compound! { "Name" => "minecraft:air" }];
+        for i in 1..20 {
+            palette_entries.push(compound! {
+                "Name" => format!("minecraft:stone_{i}"),
+            });
+        }
+        let mut indices = vec![0usize; 30];
+        indices[0] = 1;
+        indices[12] = 19; // spans long 0 -> long 1
+        indices[13] = 17; // starts at bit 1 of long 1
+        indices[25] = 18; // spans long 1 -> long 2
+        indices[29] = 15; // end of array
+
+        let root = compound! {
+            "Regions" => compound! {
+                "SpanTest" => compound! {
+                    "Position" => compound! { "x" => 0i32, "y" => 0i32, "z" => 0i32 },
+                    "Size" => compound! { "x" => 5i32, "y" => 2i32, "z" => 3i32 },
+                    "BlockStatePalette" => List::compounds(palette_entries),
+                    "BlockStates" => pack_litematic_states(&indices, 5),
+                },
+            },
+        };
+        let bytes = to_bytes("", &root, Compression::Gzip).unwrap();
+        let obj = CustomObject::from_litematic_bytes("span", &bytes).unwrap();
+
+        assert_eq!(obj.blocks.len(), 5);
+        // idx = (ly * 3 + lz) * 5 + lx
+        // 0  -> (0, 0, 0) = stone_1
+        // 12 -> ly=0, lz=2, lx=2 = stone_19
+        // 13 -> ly=0, lz=2, lx=3 = stone_17
+        // 25 -> ly=1, lz=2, lx=0 = stone_18
+        // 29 -> ly=1, lz=2, lx=4 = stone_15
+        assert!(obj.blocks.contains(&ObjectBlock {
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            block: "minecraft:stone_1".into(),
+        }));
+        assert!(obj.blocks.contains(&ObjectBlock {
+            dx: 2,
+            dy: 0,
+            dz: 2,
+            block: "minecraft:stone_19".into(),
+        }));
+        assert!(obj.blocks.contains(&ObjectBlock {
+            dx: 3,
+            dy: 0,
+            dz: 2,
+            block: "minecraft:stone_17".into(),
+        }));
+        assert!(obj.blocks.contains(&ObjectBlock {
+            dx: 0,
+            dy: 1,
+            dz: 2,
+            block: "minecraft:stone_18".into(),
+        }));
+        assert!(obj.blocks.contains(&ObjectBlock {
+            dx: 4,
+            dy: 1,
+            dz: 2,
+            block: "minecraft:stone_15".into(),
+        }));
     }
 }

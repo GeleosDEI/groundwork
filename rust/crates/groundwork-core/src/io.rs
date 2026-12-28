@@ -18,7 +18,9 @@ const MAGIC: &[u8; 4] = b"GWRK";
 /// 1: initial format. 2: dimensions gained resources and caverns levels, and
 /// tiles store uniform data and heights compactly. 3: worlds gained
 /// `custom_terrains` and `custom_layers`. 4: worlds gained `imported_from`.
-const FORMAT_VERSION: u32 = 4;
+/// 5: worlds gained `smooth_snow`, `CustomObject` gained extended placement/collision
+/// attributes, and `CustomLayer` gained `Cave` and `Ores`.
+const FORMAT_VERSION: u32 = 5;
 
 #[derive(Debug)]
 pub enum Error {
@@ -105,6 +107,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<World, Error> {
         1 => bincode::deserialize_from::<_, v1::World>(data)?.into(),
         2 => bincode::deserialize_from::<_, v2::World>(data)?.into(),
         3 => bincode::deserialize_from::<_, v3::World>(data)?.into(),
+        4 => bincode::deserialize_from::<_, v4::World>(data)?.into(),
         _ => bincode::deserialize_from(data)?,
     })
 }
@@ -252,9 +255,11 @@ mod v2 {
     }
 }
 
-/// The version 3 layout, kept so v3 `.gwork` files open with `imported_from: None`.
+/// The version 3 layout, kept so v3 `.gwork` files open with `imported_from: None`
+/// and v4-era `CustomObject` defaults.
 mod v3 {
-    use crate::custom::{CustomLayer, CustomTerrain};
+    use super::v4;
+    use crate::custom::CustomTerrain;
     use crate::dimension::Dimension;
     use crate::world::GameMode;
     use serde::Deserialize;
@@ -269,7 +274,7 @@ mod v3 {
         map_features: bool,
         dimensions: Vec<Dimension>,
         custom_terrains: Vec<CustomTerrain>,
-        custom_layers: Vec<CustomLayer>,
+        custom_layers: Vec<v4::CustomLayer>,
     }
 
     impl From<World> for crate::world::World {
@@ -283,7 +288,125 @@ mod v3 {
                 w.map_features,
                 w.dimensions,
                 w.custom_terrains,
-                w.custom_layers,
+                w.custom_layers.into_iter().map(Into::into).collect(),
+            )
+        }
+    }
+}
+
+/// The version 4 layout, kept so v3 and v4 `.gwork` files upgrade cleanly into v5
+/// (`smooth_snow: false` and default values for the new [`crate::CustomObject`] fields).
+mod v4 {
+    use crate::custom::{
+        CustomLayer as CurrentCustomLayer, CustomObject as CurrentCustomObject,
+        CustomObjectLayer as CurrentCustomObjectLayer, CustomTerrain, GroundCoverLayer,
+        ObjectBlock, PlantsLayer,
+    };
+    use crate::dimension::Dimension;
+    use crate::layers::OverlayPattern;
+    use crate::world::GameMode;
+    use serde::Deserialize;
+    use std::path::PathBuf;
+
+    #[derive(Deserialize)]
+    pub struct CustomObject {
+        name: String,
+        dimensions: [u32; 3],
+        offset: [i32; 3],
+        blocks: Vec<ObjectBlock>,
+        frequency: u32,
+        random_rotation: bool,
+        random_mirror: bool,
+        place_on_land: bool,
+        place_on_water: bool,
+        extend_foundation: bool,
+    }
+
+    impl From<CustomObject> for CurrentCustomObject {
+        fn from(o: CustomObject) -> Self {
+            CurrentCustomObject {
+                name: o.name,
+                dimensions: o.dimensions,
+                offset: o.offset,
+                blocks: o.blocks,
+                frequency: o.frequency,
+                random_rotation: o.random_rotation,
+                random_mirror: o.random_mirror,
+                place_on_land: o.place_on_land,
+                place_on_water: o.place_on_water,
+                extend_foundation: o.extend_foundation,
+                ..CurrentCustomObject::default()
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub struct CustomObjectLayer {
+        id: String,
+        name: String,
+        colour: [u8; 3],
+        pattern: OverlayPattern,
+        objects: Vec<CustomObject>,
+        sparsity: u32,
+    }
+
+    impl From<CustomObjectLayer> for CurrentCustomObjectLayer {
+        fn from(l: CustomObjectLayer) -> Self {
+            CurrentCustomObjectLayer {
+                id: l.id,
+                name: l.name,
+                colour: l.colour,
+                pattern: l.pattern,
+                objects: l.objects.into_iter().map(Into::into).collect(),
+                sparsity: l.sparsity,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub enum CustomLayer {
+        Objects(CustomObjectLayer),
+        GroundCover(GroundCoverLayer),
+        Plants(PlantsLayer),
+    }
+
+    impl From<CustomLayer> for CurrentCustomLayer {
+        fn from(l: CustomLayer) -> Self {
+            match l {
+                CustomLayer::Objects(o) => CurrentCustomLayer::Objects(o.into()),
+                CustomLayer::GroundCover(g) => CurrentCustomLayer::GroundCover(g),
+                CustomLayer::Plants(p) => CurrentCustomLayer::Plants(p),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub struct World {
+        name: String,
+        seed: u64,
+        spawn: (i32, i32),
+        game_mode: GameMode,
+        allow_cheats: bool,
+        map_features: bool,
+        dimensions: Vec<Dimension>,
+        custom_terrains: Vec<CustomTerrain>,
+        custom_layers: Vec<CustomLayer>,
+        imported_from: Option<PathBuf>,
+    }
+
+    impl From<World> for crate::world::World {
+        fn from(w: World) -> Self {
+            crate::world::World::from_v4(
+                w.name,
+                w.seed,
+                w.spawn,
+                w.game_mode,
+                w.allow_cheats,
+                w.map_features,
+                w.dimensions,
+                w.custom_terrains,
+                w.custom_layers.into_iter().map(Into::into).collect(),
+                w.imported_from,
             )
         }
     }
@@ -544,6 +667,7 @@ mod tests {
                     place_on_land: true,
                     place_on_water: false,
                     extend_foundation: true,
+                    ..CustomObject::default()
                 }],
                 sparsity: DEFAULT_OBJECT_SPARSITY,
             }))
@@ -694,5 +818,257 @@ mod tests {
         assert_eq!(back.imported_from, Some(source));
         assert!(back.dimensions()[0].is_chunk_read_only(0, 0));
         assert!(!back.dimensions()[0].is_chunk_read_only(1, 0));
+    }
+
+    #[test]
+    fn opens_version_4_files_and_round_trips_version_5_all_layers_and_smooth_snow() {
+        use crate::custom::{
+            CaveFillMode, CaveLayer, CeilingMode, CollideMode, CustomLayer, CustomObject,
+            CustomObjectLayer, CustomTerrain, EdgeShape, FloorMode, GroundCoverLayer,
+            LeafDecayMode, MixedMaterial, NoiseVariation, ObjectBlock, ObjectPlacement, OresLayer,
+            PlantEntry, PlantSpecies, PlantsLayer, ReplaceUnderground, WaterlogMode,
+            DEFAULT_OBJECT_SPARSITY,
+        };
+        use crate::dimension::Dimension;
+        use crate::layers::OverlayPattern;
+        use crate::world::GameMode;
+        use std::path::PathBuf;
+
+        // Exact v4 wire layout with an embedded CustomObject using only the 10 pre-v5 fields.
+        #[derive(serde::Serialize)]
+        struct V4CustomObject {
+            name: String,
+            dimensions: [u32; 3],
+            offset: [i32; 3],
+            blocks: Vec<ObjectBlock>,
+            frequency: u32,
+            random_rotation: bool,
+            random_mirror: bool,
+            place_on_land: bool,
+            place_on_water: bool,
+            extend_foundation: bool,
+        }
+        #[derive(serde::Serialize)]
+        struct V4CustomObjectLayer {
+            id: String,
+            name: String,
+            colour: [u8; 3],
+            pattern: OverlayPattern,
+            objects: Vec<V4CustomObject>,
+            sparsity: u32,
+        }
+        #[derive(serde::Serialize)]
+        enum V4CustomLayer {
+            Objects(V4CustomObjectLayer),
+            #[allow(dead_code)]
+            GroundCover(GroundCoverLayer),
+            #[allow(dead_code)]
+            Plants(PlantsLayer),
+        }
+        #[derive(serde::Serialize)]
+        struct V4World {
+            name: String,
+            seed: u64,
+            spawn: (i32, i32),
+            game_mode: GameMode,
+            allow_cheats: bool,
+            map_features: bool,
+            dimensions: Vec<Dimension>,
+            custom_terrains: Vec<CustomTerrain>,
+            custom_layers: Vec<V4CustomLayer>,
+            imported_from: Option<PathBuf>,
+        }
+
+        let dim = generate(&GenerateOptions {
+            width_tiles: 1,
+            length_tiles: 1,
+            seed: 29,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let v4_world = V4World {
+            name: "LegacyV4".into(),
+            seed: 29,
+            spawn: (-5, 7),
+            game_mode: GameMode::Survival,
+            allow_cheats: false,
+            map_features: true,
+            dimensions: vec![dim.clone()],
+            custom_terrains: Vec::new(),
+            custom_layers: vec![V4CustomLayer::Objects(V4CustomObjectLayer {
+                id: "old_rocks".into(),
+                name: "Old Rocks".into(),
+                colour: [0x77, 0x77, 0x88],
+                pattern: OverlayPattern::Stipple,
+                objects: vec![V4CustomObject {
+                    name: "boulder".into(),
+                    dimensions: [1, 1, 1],
+                    offset: [0, 0, 0],
+                    blocks: vec![ObjectBlock {
+                        dx: 0,
+                        dy: 0,
+                        dz: 0,
+                        block: "minecraft:stone".into(),
+                    }],
+                    frequency: 75,
+                    random_rotation: false,
+                    random_mirror: true,
+                    place_on_land: true,
+                    place_on_water: true,
+                    extend_foundation: true,
+                }],
+                sparsity: DEFAULT_OBJECT_SPARSITY,
+            })],
+            imported_from: Some(PathBuf::from("/saves/v4_world")),
+        };
+
+        let v4_path =
+            std::env::temp_dir().join(format!("groundwork-v4-mig-{}.gwork", std::process::id()));
+        {
+            let mut out = File::create(&v4_path).unwrap();
+            out.write_all(MAGIC).unwrap();
+            out.write_all(&4u32.to_be_bytes()).unwrap();
+            let mut gz = GzEncoder::new(out, Compression::fast());
+            bincode::serialize_into(&mut gz, &v4_world).unwrap();
+            gz.finish().unwrap();
+        }
+
+        let migrated = load(&v4_path).unwrap();
+        std::fs::remove_file(&v4_path).ok();
+        assert_eq!(migrated.name, "LegacyV4");
+        assert!(!migrated.smooth_snow);
+        assert_eq!(
+            migrated.imported_from,
+            Some(PathBuf::from("/saves/v4_world"))
+        );
+        let CustomLayer::Objects(old_layer) = migrated.custom_layer("old_rocks").unwrap() else {
+            panic!("expected upgraded Objects layer");
+        };
+        let upgraded = &old_layer.objects[0];
+        assert_eq!(upgraded.name, "boulder");
+        assert_eq!(upgraded.frequency, 75);
+        assert!(!upgraded.random_rotation);
+        assert!(upgraded.place_on_water);
+        assert!(upgraded.extend_foundation);
+        // New v5 CustomObject fields take their defaults.
+        assert_eq!(upgraded.placement, ObjectPlacement::RelativeToTerrain);
+        assert_eq!(upgraded.height_offset, 0);
+        assert_eq!(upgraded.random_y_variation, 0);
+        assert!(!upgraded.place_on_air);
+        assert!(!upgraded.place_under_water);
+        assert!(!upgraded.place_on_lava);
+        assert!(!upgraded.place_under_lava);
+        assert!(upgraded.collide_with_fluids);
+        assert_eq!(upgraded.collide_mode, CollideMode::SolidBlocks);
+        assert_eq!(upgraded.replace_underground, ReplaceUnderground::Always);
+        assert_eq!(upgraded.leaf_decay, LeafDecayMode::AsExported);
+        assert_eq!(upgraded.waterlogging, WaterlogMode::Managed);
+        assert_eq!(upgraded.replace_with_air, None);
+
+        // Now build a v5 world with smooth_snow = true and all 5 CustomLayer variants.
+        let mut world = World::new("Wave5World", 29, dim);
+        world.smooth_snow = true;
+
+        let mut custom_obj = CustomObject {
+            name: "floating_tower".into(),
+            dimensions: [1, 2, 1],
+            offset: [0, 0, 0],
+            blocks: vec![
+                ObjectBlock {
+                    dx: 0,
+                    dy: 0,
+                    dz: 0,
+                    block: "minecraft:stone_bricks".into(),
+                },
+                ObjectBlock {
+                    dx: 0,
+                    dy: 1,
+                    dz: 0,
+                    block: "minecraft:oak_leaves[persistent=false]".into(),
+                },
+            ],
+            placement: ObjectPlacement::FixedHeight,
+            height_offset: 120,
+            random_y_variation: 4,
+            place_on_air: true,
+            place_under_water: true,
+            place_on_lava: false,
+            place_under_lava: true,
+            collide_with_fluids: false,
+            collide_mode: CollideMode::AllBlocks,
+            replace_underground: ReplaceUnderground::IfSolid,
+            leaf_decay: LeafDecayMode::Persist,
+            waterlogging: WaterlogMode::AsExported,
+            replace_with_air: Some("minecraft:sponge".into()),
+            ..CustomObject::default()
+        };
+        custom_obj.auto_offset();
+
+        assert!(
+            world.add_custom_layer(CustomLayer::Objects(CustomObjectLayer {
+                id: "towers".into(),
+                name: "Towers".into(),
+                colour: [0x66, 0x88, 0xcc],
+                pattern: OverlayPattern::Stipple,
+                objects: vec![custom_obj],
+                sparsity: DEFAULT_OBJECT_SPARSITY,
+            }))
+        );
+        assert!(
+            world.add_custom_layer(CustomLayer::GroundCover(GroundCoverLayer {
+                id: "moss".into(),
+                name: "Moss".into(),
+                colour: [0x44, 0xaa, 0x44],
+                pattern: OverlayPattern::SolidTint,
+                material: MixedMaterial::simple("minecraft:moss_block"),
+                thickness: 1,
+                edge_shape: EdgeShape::Smooth,
+                edge_width: 2,
+            }))
+        );
+        assert!(world.add_custom_layer(CustomLayer::Plants(PlantsLayer {
+            id: "meadow".into(),
+            name: "Meadow".into(),
+            colour: [0xdd, 0xaa, 0x22],
+            pattern: OverlayPattern::CrossHatch,
+            plants: vec![PlantEntry {
+                species: PlantSpecies::Allium,
+                weight: 100,
+                min_growth: 0,
+                max_growth: 0,
+            }],
+            clear_existing: false,
+        })));
+
+        let mut cave = CaveLayer::new("underdark", "Underdark");
+        cave.ceiling_mode = CeilingMode::FixedDepth;
+        cave.ceiling_level = 12;
+        cave.ceiling_variation = NoiseVariation {
+            range: 5,
+            scale: 120.0,
+            roughness: 4,
+        };
+        cave.floor_mode = FloorMode::OppositeOfTerrain;
+        cave.floor_level = 24;
+        cave.flood = true;
+        cave.flood_level = 18;
+        cave.flood_with_lava = true;
+        cave.fill = CaveFillMode::Light(12);
+        cave.floor_material = Some(MixedMaterial::simple("minecraft:deepslate"));
+        assert!(world.add_custom_layer(CustomLayer::Cave(cave)));
+
+        let ores = OresLayer::new("rich_ores", "Rich Ores");
+        assert!(world.add_custom_layer(CustomLayer::Ores(ores)));
+
+        let v5_path =
+            std::env::temp_dir().join(format!("groundwork-v5-{}.gwork", std::process::id()));
+        save(&world, &v5_path).unwrap();
+        let back = load(&v5_path).unwrap();
+        std::fs::remove_file(&v5_path).ok();
+
+        assert!(back.smooth_snow);
+        assert_eq!(back.custom_layers.len(), 5);
+        assert_eq!(back.custom_layers, world.custom_layers);
     }
 }

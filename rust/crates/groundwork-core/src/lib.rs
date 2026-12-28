@@ -27,9 +27,11 @@ pub mod world;
 
 pub use brush::{BrushError, CustomBrush};
 pub use custom::{
-    BlockSpec, CustomLayer, CustomObject, CustomObjectLayer, CustomTerrain, EdgeShape,
-    GroundCoverLayer, MaterialMode, MaterialRow, MixedMaterial, ObjectBlock, ObjectError,
-    PlantEntry, PlantKind, PlantSpecies, PlantsLayer,
+    vanilla_minecraft_ores, BlockSpec, CaveFillMode, CaveLayer, CeilingMode, CollideMode,
+    CustomLayer, CustomObject, CustomObjectLayer, CustomTerrain, EdgeShape, FloorMode,
+    GroundCoverLayer, LeafDecayMode, MaterialMode, MaterialRow, MixedMaterial, NoiseVariation,
+    ObjectBlock, ObjectError, ObjectPlacement, OreDistribution, OreEntry, OresLayer, PlantEntry,
+    PlantKind, PlantSpecies, PlantsLayer, ReplaceUnderground, WaterlogMode,
 };
 pub use dimension::{Dimension, DimensionKind, Extent};
 pub use filter::{BrushFilter, MaterialTarget};
