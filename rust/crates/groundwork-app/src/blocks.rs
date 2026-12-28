@@ -1,8 +1,5 @@
 //! IDE-style Minecraft 1.21 block ID autocomplete catalogue, matcher, and egui widget.
 
-// Temporarily allowed until UI integration wires these helpers.
-#![allow(dead_code)]
-
 use crate::theme;
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Margin, Rect, Rounding, Sense, Stroke, TextFormat,
@@ -952,11 +949,21 @@ pub fn block_id_edit(
     let had_focus = ui.memory(|m| m.has_focus(edit_id));
     let is_dismissed = ac.dismissed_for.as_deref() == Some(value.as_str());
     let popup_active = had_focus && !suggestions.is_empty() && !is_dismissed;
+    // Also catch Escape when egui already surrendered focus in begin_pass while the popup was open.
+    let can_dismiss_on_esc =
+        !suggestions.is_empty() && !is_dismissed && (popup_active || ac.was_open);
 
     // Intercept Tab/Enter/Arrows/Escape BEFORE TextEdit runs so Tab accepts the completion
-    // directly instead of moving focus away from the field.
+    // directly instead of moving focus away from the field, and Escape dismisses the popup
+    // without closing the parent modal dialog.
     let mut accepted_by_key: Option<&'static str> = None;
-    if popup_active {
+    let mut dismissed_by_esc = false;
+    if can_dismiss_on_esc
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        ac.dismissed_for = Some(value.clone());
+        dismissed_by_esc = true;
+    } else if popup_active {
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
             ac.selected = (ac.selected + 1) % suggestions.len();
         }
@@ -967,14 +974,10 @@ pub fn block_id_edit(
                 ac.selected - 1
             };
         }
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            ac.dismissed_for = Some(value.clone());
-        } else {
-            let tab = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
-            let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            if tab || enter {
-                accepted_by_key = Some(suggestions[ac.selected]);
-            }
+        let tab = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+        let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        if tab || enter {
+            accepted_by_key = Some(suggestions[ac.selected]);
         }
     } else if had_focus
         && !suggestions.is_empty()
@@ -1002,7 +1005,9 @@ pub fn block_id_edit(
         .show(ui);
     let mut response = output.response;
 
-    if changed_by_ac {
+    if dismissed_by_esc {
+        ui.memory_mut(|m| m.request_focus(edit_id));
+    } else if changed_by_ac {
         response.mark_changed();
         ui.memory_mut(|m| m.request_focus(edit_id));
         set_cursor_to_end(ui.ctx(), edit_id, value);
@@ -1331,5 +1336,105 @@ mod tests {
         assert_eq!(ghost_suffix("oak_log[axis=y]", "oak_log"), None);
         assert_eq!(ghost_suffix("modid:st", "stone"), None);
         assert_eq!(ghost_suffix("", "stone"), None);
+    }
+
+    #[test]
+    fn escape_dismisses_popup_without_leaking_to_parent_modal() {
+        let ctx = egui::Context::default();
+        let mut value = "deepsl".to_owned();
+        let mut edit_id = egui::Id::NULL;
+
+        // Frame 1: render widget and request focus.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = block_id_edit(ui, "test_escape_field", &mut value, "hint", 200.0);
+                edit_id = resp.id;
+                resp.request_focus();
+            });
+        });
+        assert!(ctx.memory(|m| m.has_focus(edit_id)));
+
+        // Frame 2: focused frame opens the autocomplete popup.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = block_id_edit(ui, "test_escape_field", &mut value, "hint", 200.0);
+            });
+        });
+
+        let esc_event = || {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        };
+
+        // Frame 3: first Escape dismisses the popup and is consumed before the modal checks it.
+        let mut esc_leaked = true;
+        let _ = ctx.run(esc_event(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = block_id_edit(ui, "test_escape_field", &mut value, "hint", 200.0);
+            });
+            esc_leaked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        assert!(
+            !esc_leaked,
+            "first Escape should be consumed by autocomplete popup and not close parent modal"
+        );
+
+        // Frame 4: second Escape (popup already dismissed) reaches the parent modal.
+        let mut second_esc_seen = false;
+        let _ = ctx.run(esc_event(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = block_id_edit(ui, "test_escape_field", &mut value, "hint", 200.0);
+            });
+            second_esc_seen = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        assert!(
+            second_esc_seen,
+            "second Escape after popup dismissal should pass through to parent modal"
+        );
+    }
+
+    #[test]
+    fn tab_completes_active_block_suggestion() {
+        let ctx = egui::Context::default();
+        let mut value = "deepsl".to_owned();
+
+        // Frame 1: focus the widget.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = block_id_edit(ui, "test_tab_field", &mut value, "hint", 200.0);
+                resp.request_focus();
+            });
+        });
+        // Frame 2: open popup while focused.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = block_id_edit(ui, "test_tab_field", &mut value, "hint", 200.0);
+            });
+        });
+        // Frame 3: press Tab to accept the top suggestion ("deepslate").
+        let mut tab_input = egui::RawInput::default();
+        tab_input.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: Some(egui::Key::Tab),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut changed = false;
+        let _ = ctx.run(tab_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = block_id_edit(ui, "test_tab_field", &mut value, "hint", 200.0);
+                changed = resp.changed();
+            });
+        });
+        assert!(changed, "Tab completion should mark response changed");
+        assert_eq!(value, "minecraft:deepslate");
     }
 }

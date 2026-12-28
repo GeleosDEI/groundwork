@@ -1,6 +1,8 @@
 //! Modal dialogs: new world, export, and confirming lost changes.
 
+use crate::blocks;
 use crate::icons::{self, Icon};
+use crate::prefs::{DirKind, UserPrefs};
 use crate::theme;
 use crate::widgets::{self, terrain_picker};
 use eframe::egui::{
@@ -359,7 +361,7 @@ impl NewWorldForm {
                 "new_world_terrain",
                 &mut self.terrain,
                 &mut self.terrain_filter,
-                140.0,
+                260.0,
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -410,7 +412,7 @@ impl HeightMapForm {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+    pub fn show(&mut self, ctx: &egui::Context, prefs: &mut UserPrefs) -> Outcome<()> {
         let mut outcome = Outcome::Open;
         modal(ctx, "Import height map", 460.0, |ui| {
             ui.label(
@@ -426,10 +428,12 @@ impl HeightMapForm {
                 );
                 if ui.button("Browse…").clicked() {
                     let mut picker = rfd::FileDialog::new().add_filter("PNG image", &["png"]);
-                    if let Some(dir) = existing_dir_hint(&self.path) {
+                    let fallback = existing_dir_hint(&self.path);
+                    if let Some(dir) = prefs.initial_dir(DirKind::Heightmaps, fallback.as_deref()) {
                         picker = picker.set_directory(dir);
                     }
                     if let Some(file) = picker.pick_file() {
+                        prefs.remember_file(DirKind::Heightmaps, &file);
                         self.path = file.display().to_string();
                     }
                 }
@@ -484,7 +488,7 @@ impl HeightMapForm {
                 "height_map_terrain",
                 &mut self.terrain,
                 &mut self.terrain_filter,
-                120.0,
+                260.0,
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -685,7 +689,7 @@ impl ExportForm {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+    pub fn show(&mut self, ctx: &egui::Context, prefs: &mut UserPrefs) -> Outcome<()> {
         let mut outcome = Outcome::Open;
         modal(ctx, "Export to Minecraft", 460.0, |ui| {
             ui.label(
@@ -701,10 +705,14 @@ impl ExportForm {
                 if ui.button("Browse…").clicked() {
                     let mut picker =
                         rfd::FileDialog::new().set_title("Choose an empty folder for the world");
-                    if let Some(dir) = browse_dir_hint(&self.path) {
+                    let fallback = browse_dir_hint(&self.path);
+                    if let Some(dir) =
+                        prefs.initial_dir(DirKind::MinecraftSaves, fallback.as_deref())
+                    {
                         picker = picker.set_directory(dir);
                     }
                     if let Some(dir) = picker.pick_folder() {
+                        prefs.remember_dir(DirKind::MinecraftSaves, &dir);
                         self.path = dir.display().to_string();
                     }
                 }
@@ -798,7 +806,7 @@ impl ImportMcForm {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+    pub fn show(&mut self, ctx: &egui::Context, prefs: &mut UserPrefs) -> Outcome<()> {
         let mut outcome = Outcome::Open;
         modal(ctx, "Import Minecraft map", 480.0, |ui| {
             ui.label(
@@ -818,10 +826,14 @@ impl ImportMcForm {
                 if ui.button("Browse…").clicked() {
                     let mut picker =
                         rfd::FileDialog::new().set_title("Choose a Minecraft save folder");
-                    if let Some(dir) = browse_dir_hint(&self.path) {
+                    let fallback = browse_dir_hint(&self.path);
+                    if let Some(dir) =
+                        prefs.initial_dir(DirKind::MinecraftSaves, fallback.as_deref())
+                    {
                         picker = picker.set_directory(dir);
                     }
                     if let Some(dir) = picker.pick_folder() {
+                        prefs.remember_dir(DirKind::MinecraftSaves, &dir);
                         self.path = dir.display().to_string();
                     }
                 }
@@ -866,6 +878,8 @@ impl ImportMcForm {
 #[derive(Debug, Clone)]
 pub struct MergeMcForm {
     pub path: String,
+    /// Original Minecraft save folder if the world was imported; prioritised in Browse.
+    pub imported_from: Option<PathBuf>,
     pub backup: bool,
     pub replace_chunks: bool,
     pub merge_surface: bool,
@@ -887,6 +901,7 @@ impl MergeMcForm {
         let defaults = MergeOptions::default();
         MergeMcForm {
             path,
+            imported_from: imported_from.map(Path::to_path_buf),
             backup: defaults.backup,
             replace_chunks: defaults.replace_chunks,
             merge_surface: defaults.merge_surface,
@@ -916,7 +931,7 @@ impl MergeMcForm {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+    pub fn show(&mut self, ctx: &egui::Context, prefs: &mut UserPrefs) -> Outcome<()> {
         let mut outcome = Outcome::Open;
         modal(ctx, "Merge with Minecraft map", 480.0, |ui| {
             ui.label(
@@ -936,10 +951,21 @@ impl MergeMcForm {
                 if ui.button("Browse…").clicked() {
                     let mut picker =
                         rfd::FileDialog::new().set_title("Choose target Minecraft save folder");
-                    if let Some(dir) = browse_dir_hint(&self.path) {
+                    // Keep world.imported_from as first priority when merging an imported map.
+                    let start_dir = self
+                        .imported_from
+                        .as_deref()
+                        .filter(|p| p.is_dir())
+                        .map(Path::to_path_buf)
+                        .or_else(|| {
+                            let fallback = browse_dir_hint(&self.path);
+                            prefs.initial_dir(DirKind::MinecraftSaves, fallback.as_deref())
+                        });
+                    if let Some(dir) = start_dir {
                         picker = picker.set_directory(dir);
                     }
                     if let Some(dir) = picker.pick_folder() {
+                        prefs.remember_dir(DirKind::MinecraftSaves, &dir);
                         self.path = dir.display().to_string();
                     }
                 }
@@ -1169,6 +1195,7 @@ pub fn show_mixed_material_editor(ui: &mut egui::Ui, id_salt: &str, material: &m
 
     egui::ScrollArea::vertical()
         .id_salt((id_salt, "material_rows"))
+        .min_scrolled_height(120.0)
         .max_height(175.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
@@ -1182,10 +1209,12 @@ pub fn show_mixed_material_editor(ui: &mut egui::Ui, id_salt: &str, material: &m
                             + (if show_scale { 66.0 } else { 0.0 })
                             + 30.0;
                         let block_w = (ui.available_width() - extra_w).max(140.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut row.block)
-                                .hint_text("minecraft:mossy_cobblestone")
-                                .desired_width(block_w),
+                        blocks::block_id_edit(
+                            ui,
+                            (id_salt, "block", idx),
+                            &mut row.block,
+                            "minecraft:mossy_cobblestone",
+                            block_w,
                         );
                         if show_weight {
                             ui.add_sized(
@@ -1476,7 +1505,7 @@ impl CustomObjectLayerForm {
         }))
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> ObjectLayerOutcome {
+    pub fn show(&mut self, ctx: &egui::Context, prefs: &mut UserPrefs) -> ObjectLayerOutcome {
         let mut outcome = ObjectLayerOutcome::Open;
         let title = if self.editing_id.is_some() {
             "Edit custom object layer"
@@ -1538,13 +1567,17 @@ impl CustomObjectLayerForm {
                         )
                         .clicked()
                     {
-                        if let Some(paths) = rfd::FileDialog::new()
-                            .add_filter(
-                                "Custom objects",
-                                &["nbt", "schem", "schematic", "litematic", "bo2", "bo3"],
-                            )
-                            .pick_files()
-                        {
+                        let mut picker = rfd::FileDialog::new().add_filter(
+                            "Custom objects",
+                            &["nbt", "schem", "schematic", "litematic", "bo2", "bo3"],
+                        );
+                        if let Some(dir) = prefs.initial_dir(DirKind::Objects, None) {
+                            picker = picker.set_directory(dir);
+                        }
+                        if let Some(paths) = picker.pick_files() {
+                            if let Some(first) = paths.first() {
+                                prefs.remember_file(DirKind::Objects, first);
+                            }
                             for path in paths {
                                 match CustomObject::load_file(&path) {
                                     Ok(obj) => self.objects.push(obj),
@@ -1567,8 +1600,9 @@ impl CustomObjectLayerForm {
             let mut edit_attr_idx: Option<usize> = None;
             egui::ScrollArea::vertical()
                 .id_salt("custom_objects_list")
-                .max_height(240.0)
-                .auto_shrink([false, true])
+                .min_scrolled_height(260.0)
+                .max_height(300.0)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if self.objects.is_empty() {
                         ui.label(
@@ -1757,19 +1791,19 @@ impl ObjectAttributesForm {
     pub fn show(&mut self, ctx: &egui::Context) -> Outcome<()> {
         let mut outcome = Outcome::Open;
         let max_w = (ctx.screen_rect().width() - 32.0).clamp(560.0, 900.0);
-        let max_h = (ctx.screen_rect().height() - 150.0).clamp(360.0, 560.0);
 
         modal(ctx, "Object attributes", max_w, |ui| {
             ui.horizontal_top(|ui| {
                 let left_w = (max_w * 0.56).clamp(320.0, 490.0);
                 let right_w = (ui.available_width() - left_w - 14.0).max(210.0);
 
-                // Left scrollable attributes form.
+                // Left scrollable attributes form sized to fill the modal alongside the preview.
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
                     egui::ScrollArea::vertical()
                         .id_salt("object_attributes_scroll")
-                        .max_height(max_h)
+                        .min_scrolled_height(460.0)
+                        .max_height(480.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
@@ -1974,12 +2008,15 @@ impl ObjectAttributesForm {
                             // Replace with air & foundation
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut self.replace_with_air_enabled, "Replace with air");
-                                ui.add_enabled(
-                                    self.replace_with_air_enabled,
-                                    egui::TextEdit::singleline(&mut self.replace_with_air_block)
-                                        .hint_text("minecraft:sponge")
-                                        .desired_width(f32::INFINITY),
-                                );
+                                ui.add_enabled_ui(self.replace_with_air_enabled, |ui| {
+                                    blocks::block_id_edit(
+                                        ui,
+                                        "obj_replace_with_air_block",
+                                        &mut self.replace_with_air_block,
+                                        "minecraft:sponge",
+                                        ui.available_width().max(140.0),
+                                    );
+                                });
                             });
                             ui.checkbox(
                                 &mut self.object.extend_foundation,
@@ -2010,7 +2047,7 @@ impl ObjectAttributesForm {
                         });
                     });
                     ui.add_space(4.0);
-                    let preview_h = (max_h - 68.0).max(240.0);
+                    let preview_h = 412.0;
                     paint_object_isometric_preview(
                         ui,
                         &self.object,
@@ -2708,8 +2745,9 @@ impl PlantsLayerForm {
                 let needle = self.search.trim().to_lowercase();
                 egui::ScrollArea::vertical()
                     .id_salt("plant_catalogue_list")
-                    .max_height(230.0)
-                    .auto_shrink([false, true])
+                    .min_scrolled_height(220.0)
+                    .max_height(260.0)
+                    .auto_shrink([false, false])
                     .show(&mut cols[0], |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let mut last_cat = "";
@@ -2770,8 +2808,9 @@ impl PlantsLayerForm {
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("plant_selected_list")
-                    .max_height(264.0)
-                    .auto_shrink([false, true])
+                    .min_scrolled_height(254.0)
+                    .max_height(294.0)
+                    .auto_shrink([false, false])
                     .show(&mut cols[1], |ui| {
                         if self.plants.is_empty() {
                             ui.label(
@@ -3092,19 +3131,19 @@ impl CaveLayerForm {
             "New Cave/Tunnel Layer"
         };
         let max_w = (ctx.screen_rect().width() - 32.0).clamp(640.0, 940.0);
-        let max_h = (ctx.screen_rect().height() - 160.0).clamp(380.0, 560.0);
 
         modal(ctx, title, max_w, |ui| {
             ui.horizontal_top(|ui| {
                 let left_w = (max_w * 0.54).clamp(340.0, 500.0);
                 let right_w = (ui.available_width() - left_w - 14.0).max(240.0);
 
-                // Left scrollable configuration form.
+                // Left scrollable configuration form sized alongside the cross-section preview.
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
                     egui::ScrollArea::vertical()
                         .id_salt("cave_layer_form_scroll")
-                        .max_height(max_h)
+                        .min_scrolled_height(480.0)
+                        .max_height(500.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
@@ -3379,7 +3418,7 @@ impl CaveLayerForm {
                     );
                     ui.add_space(4.0);
                     let preview_layer = self.to_cave_layer("preview".into());
-                    let preview_h = (max_h - 46.0).max(260.0);
+                    let preview_h = 454.0;
                     paint_cave_cross_section(ui, &preview_layer, vec2(right_w, preview_h));
                     ui.add_space(4.0);
                     ui.label(
@@ -3849,7 +3888,6 @@ impl OresLayerForm {
             "New Custom Ores Layer"
         };
         let max_w = (ctx.screen_rect().width() - 32.0).clamp(680.0, 920.0);
-        let max_h = (ctx.screen_rect().height() - 280.0).clamp(220.0, 380.0);
 
         modal(ctx, title, max_w, |ui| {
             egui::Grid::new("ores_header")
@@ -3914,7 +3952,8 @@ impl OresLayerForm {
 
             egui::ScrollArea::vertical()
                 .id_salt("ores_entries_scroll")
-                .max_height(max_h)
+                .min_scrolled_height(280.0)
+                .max_height(340.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if self.entries.is_empty() {
@@ -3939,24 +3978,27 @@ impl OresLayerForm {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.color_edit_button_srgb(&mut entry.colour);
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut entry.block)
-                                                .hint_text("minecraft:diamond_ore")
-                                                .desired_width(210.0),
+                                        blocks::block_id_edit(
+                                            ui,
+                                            ("ore_block", idx),
+                                            &mut entry.block,
+                                            "minecraft:diamond_ore",
+                                            210.0,
                                         )
                                         .on_hover_text("Primary ore block ID");
 
                                         let mut deep_text =
                                             entry.deepslate_block.clone().unwrap_or_default();
-                                        let deep_resp = ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut deep_text)
-                                                    .hint_text("deepslate variant (optional)")
-                                                    .desired_width(220.0),
-                                            )
-                                            .on_hover_text(
-                                                "Optional variant substituted when replacing deepslate",
-                                            );
+                                        let deep_resp = blocks::block_id_edit(
+                                            ui,
+                                            ("ore_deepslate_block", idx),
+                                            &mut deep_text,
+                                            "deepslate variant (optional)",
+                                            220.0,
+                                        )
+                                        .on_hover_text(
+                                            "Optional variant substituted when replacing deepslate",
+                                        );
                                         if deep_resp.changed() {
                                             entry.deepslate_block = if deep_text.trim().is_empty() {
                                                 None

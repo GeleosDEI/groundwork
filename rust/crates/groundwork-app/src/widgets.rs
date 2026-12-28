@@ -109,10 +109,12 @@ pub fn terrain_picker_with_custom(
     let mut action = TerrainPickerAction::None;
     search_box(ui, filter, "Search terrain");
     let needle = filter.trim().to_lowercase();
+    let min_h = (height - 40.0).max(160.0).min(height);
     egui::ScrollArea::vertical()
         .id_salt(id)
+        .min_scrolled_height(min_h)
         .max_height(height)
-        .auto_shrink([false, true])
+        .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
 
@@ -707,6 +709,7 @@ pub fn material_target_picker(
 
             egui::ScrollArea::vertical()
                 .id_salt((id_salt, "list"))
+                .min_scrolled_height(180.0)
                 .max_height(280.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {

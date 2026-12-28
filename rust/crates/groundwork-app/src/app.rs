@@ -7,6 +7,7 @@ use crate::dialogs::{
     ObjectLayerOutcome, OresLayerForm, Outcome, PendingAction, PlantsLayerForm,
 };
 use crate::icons::{self, Icon};
+use crate::prefs::{DirKind, UserPrefs};
 use crate::theme;
 use crate::tools::{self, Brush, BrushShape, CustomLayerPaint, PaintSettings, StrokeState, Tool};
 use crate::widgets::{self, TerrainPickerAction};
@@ -188,6 +189,8 @@ pub struct App {
     merge_job: Option<MergeJob>,
     toasts: Vec<Toast>,
     allow_close: bool,
+    /// Persistent user preferences (last-used directories for file/folder pickers).
+    prefs: UserPrefs,
     /// Last window title sent; resending it every frame makes the window
     /// system wake the app again, so it would never go idle.
     window_title: String,
@@ -220,6 +223,7 @@ impl App {
             merge_job: None,
             toasts: Vec::new(),
             allow_close: false,
+            prefs: UserPrefs::load(),
             window_title: String::new(),
         };
         app.reload_custom_brushes(&cc.egui_ctx);
@@ -288,13 +292,19 @@ impl App {
     }
 
     fn import_custom_brush(&mut self, ctx: &egui::Context) {
-        let Some(src) = rfd::FileDialog::new()
-            .add_filter("PNG image", &["png"])
-            .pick_file()
-        else {
+        let default_dir = brush::default_brushes_dir();
+        let mut picker = rfd::FileDialog::new().add_filter("PNG image", &["png"]);
+        if let Some(dir) = self
+            .prefs
+            .initial_dir(DirKind::Brushes, default_dir.as_deref())
+        {
+            picker = picker.set_directory(dir);
+        }
+        let Some(src) = picker.pick_file() else {
             return;
         };
-        let Some(dir) = brush::default_brushes_dir() else {
+        self.prefs.remember_file(DirKind::Brushes, &src);
+        let Some(dir) = default_dir else {
             self.toast(
                 ToastKind::Error,
                 "Couldn't determine the custom brushes folder.",
@@ -576,12 +586,15 @@ impl App {
     }
 
     fn open(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Groundwork world", &["gwork"])
-            .pick_file()
-        else {
+        let fallback = self.doc.as_ref().and_then(|d| d.path.as_deref());
+        let mut picker = rfd::FileDialog::new().add_filter("Groundwork world", &["gwork"]);
+        if let Some(dir) = self.prefs.initial_dir(DirKind::Worlds, fallback) {
+            picker = picker.set_directory(dir);
+        }
+        let Some(path) = picker.pick_file() else {
             return;
         };
+        self.prefs.remember_file(DirKind::Worlds, &path);
         self.open_path(path);
     }
 
@@ -606,15 +619,21 @@ impl App {
         let path = match (&doc.path, save_as) {
             (Some(p), false) => p.clone(),
             _ => {
-                let picked = rfd::FileDialog::new()
+                let mut picker = rfd::FileDialog::new()
                     .add_filter("Groundwork world", &["gwork"])
                     .set_file_name(format!(
                         "{}.gwork",
                         dialogs::sanitize_filename(&doc.world.name)
-                    ))
-                    .save_file();
+                    ));
+                if let Some(dir) = self.prefs.initial_dir(DirKind::Worlds, doc.path.as_deref()) {
+                    picker = picker.set_directory(dir);
+                }
+                let picked = picker.save_file();
                 match picked {
-                    Some(p) => p,
+                    Some(p) => {
+                        self.prefs.remember_file(DirKind::Worlds, &p);
+                        p
+                    }
                     None => return false,
                 }
             }
@@ -693,16 +712,19 @@ impl App {
 
     fn export_height_map(&mut self) {
         let Some(doc) = self.doc.as_ref() else { return };
-        let Some(path) = rfd::FileDialog::new()
+        let mut picker = rfd::FileDialog::new()
             .add_filter("PNG image", &["png"])
             .set_file_name(format!(
                 "{} heights.png",
                 dialogs::sanitize_filename(&doc.world.name)
-            ))
-            .save_file()
-        else {
+            ));
+        if let Some(dir) = self.prefs.initial_dir(DirKind::Heightmaps, None) {
+            picker = picker.set_directory(dir);
+        }
+        let Some(path) = picker.save_file() else {
             return;
         };
+        self.prefs.remember_file(DirKind::Heightmaps, &path);
         let result =
             groundwork_core::heightmap::export_png(doc.world.dimension(OVERWORLD).unwrap())
                 .and_then(|png| std::fs::write(&path, png).map_err(|e| e.to_string()));
@@ -1059,6 +1081,9 @@ impl App {
                 } else {
                     View::Biomes
                 };
+            }
+            if i.key_pressed(Key::D) {
+                self.view.hide_water = !self.view.hide_water;
             }
         });
     }
@@ -1832,6 +1857,7 @@ impl App {
                 } else {
                     egui::ScrollArea::vertical()
                         .id_salt("custom_brushes_grid")
+                        .min_scrolled_height(120.0)
                         .max_height(176.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
@@ -2660,6 +2686,7 @@ impl App {
         let custom = RenderCustom {
             terrains: &doc.world.custom_terrains,
             layers: &doc.world.custom_layers,
+            hide_water: self.view.hide_water,
         };
         self.view.draw(&ctx, &painter, rect, dim, custom, &overlay);
         if response.hovered() {
@@ -2748,6 +2775,18 @@ impl App {
                             {
                                 self.view.view = View::Biomes;
                             }
+                            if icons::icon_selectable(
+                                ui,
+                                self.view.hide_water,
+                                Icon::Dry,
+                                None,
+                                "Dry",
+                            )
+                            .on_hover_text("Hide water (D)")
+                            .clicked()
+                            {
+                                self.view.hide_water = !self.view.hide_water;
+                            }
                         });
                     });
             });
@@ -2822,7 +2861,7 @@ impl App {
                     self.create_world(&form);
                 }
             },
-            Dialog::ImportHeightMap(form) => match form.show(ctx) {
+            Dialog::ImportHeightMap(form) => match form.show(ctx, &mut self.prefs) {
                 Outcome::Open => {}
                 Outcome::Cancel => self.dialog = None,
                 Outcome::Accept(()) => {
@@ -2838,7 +2877,7 @@ impl App {
                     }
                 }
             },
-            Dialog::Export(form) => match form.show(ctx) {
+            Dialog::Export(form) => match form.show(ctx, &mut self.prefs) {
                 Outcome::Open => {}
                 Outcome::Cancel => self.dialog = None,
                 Outcome::Accept(()) => {
@@ -2846,7 +2885,7 @@ impl App {
                     self.start_export(&form);
                 }
             },
-            Dialog::ImportMinecraft(form) => match form.show(ctx) {
+            Dialog::ImportMinecraft(form) => match form.show(ctx, &mut self.prefs) {
                 Outcome::Open => {}
                 Outcome::Cancel => self.dialog = None,
                 Outcome::Accept(()) => {
@@ -2854,7 +2893,7 @@ impl App {
                     self.start_import_minecraft(&form);
                 }
             },
-            Dialog::MergeMinecraft(form) => match form.show(ctx) {
+            Dialog::MergeMinecraft(form) => match form.show(ctx, &mut self.prefs) {
                 Outcome::Open => {}
                 Outcome::Cancel => self.dialog = None,
                 Outcome::Accept(()) => {
@@ -2898,7 +2937,7 @@ impl App {
                 }
             },
             Dialog::CustomObjectLayer(form) => {
-                let outcome = form.show(ctx);
+                let outcome = form.show(ctx, &mut self.prefs);
                 let errors = std::mem::take(&mut form.import_errors);
                 let form_snapshot =
                     matches!(outcome, ObjectLayerOutcome::Save).then(|| form.clone());

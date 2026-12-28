@@ -1,8 +1,5 @@
 //! Persistent cross-platform user preferences (last-used directories).
 
-// Temporarily allowed until UI integration wires these helpers.
-#![allow(dead_code)]
-
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

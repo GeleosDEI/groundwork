@@ -20,6 +20,8 @@ struct TileStamp {
     /// Blocks per texel: 1 at full detail, up to 16 when zoomed far out.
     step: i32,
     view: render::View,
+    /// Whether water/lava tinting is hidden ("Dry" display toggle).
+    hide_water: bool,
     /// Address of the tile data it shows. Tiles are copy-on-write, so a
     /// different address means the tile changed (undo, redo, flood, …).
     source: usize,
@@ -44,6 +46,8 @@ pub struct MapView {
     pub fit_pending: bool,
     /// Terrain or biome colours.
     pub view: render::View,
+    /// Hide water and lava overlays to reveal submerged terrain ("Dry" toggle).
+    pub hide_water: bool,
     /// Monotonic revision bumped whenever custom terrains or custom layers change.
     custom_rev: u64,
     textures: HashMap<(i32, i32), TileTexture>,
@@ -59,6 +63,7 @@ impl Default for MapView {
             zoom: 1.0,
             fit_pending: true,
             view: render::View::Terrain,
+            hide_water: false,
             custom_rev: 0,
             textures: HashMap::new(),
             stale: HashSet::new(),
@@ -203,6 +208,7 @@ impl MapView {
                 let stamp = TileStamp {
                     step,
                     view: self.view,
+                    hide_water: custom.hide_water,
                     source,
                     custom_rev: self.custom_rev,
                 };
@@ -419,6 +425,7 @@ mod tests {
                 let custom = render::RenderCustom {
                     terrains: &terrains,
                     layers: &[],
+                    hide_water: view.hide_water,
                 };
                 view.draw(ctx, ui.painter(), rect, &dim, custom, &overlay);
             });
@@ -428,6 +435,7 @@ mod tests {
         let stamp0 = TileStamp {
             step: 1,
             view: render::View::Terrain,
+            hide_water: false,
             source,
             custom_rev: view.custom_rev(),
         };
@@ -452,6 +460,7 @@ mod tests {
                 let custom = render::RenderCustom {
                     terrains: &terrains,
                     layers: &[],
+                    hide_water: view.hide_water,
                 };
                 view.draw(ctx, ui.painter(), rect, &dim, custom, &overlay);
             });
@@ -462,6 +471,82 @@ mod tests {
         assert!(
             second_pixel[2] > second_pixel[0] + 60,
             "expected blueish tile: {second_pixel:?}"
+        );
+    }
+
+    #[test]
+    fn hide_water_invalidates_tile_stamp_and_reveals_submerged_terrain() {
+        let ctx = egui::Context::default();
+        let mut dim = Dimension::new(DimensionKind::Overworld, -64, 320, 1);
+        let tile = dim.ensure_tile(0, 0);
+        for y in 0..TILE_SIZE {
+            for x in 0..TILE_SIZE {
+                tile.set_height(x, y, 48.0);
+                tile.set_water_level(x, y, 62);
+                tile.set_terrain(x, y, Terrain::Sand);
+            }
+        }
+
+        let mut view = MapView {
+            cam: vec2(64.0, 64.0),
+            zoom: 1.0,
+            ..Default::default()
+        };
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(256.0, 256.0));
+        let overlay = Overlay {
+            spawn: (0, 0),
+            brush: None,
+        };
+
+        // Initial draw with water visible should render blue-tinted water.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let custom = render::RenderCustom {
+                    terrains: &[],
+                    layers: &[],
+                    hide_water: view.hide_water,
+                };
+                view.draw(ctx, ui.painter(), rect, &dim, custom, &overlay);
+            });
+        });
+        let source = Arc::as_ptr(dim.tile_handle(0, 0).unwrap()) as usize;
+        let wet_stamp = TileStamp {
+            step: 1,
+            view: render::View::Terrain,
+            hide_water: false,
+            source,
+            custom_rev: view.custom_rev(),
+        };
+        assert!(!view.tile_needs_render((0, 0), wet_stamp));
+        let wet_pixel = [view.buf[0], view.buf[1], view.buf[2]];
+        assert!(
+            wet_pixel[2] > wet_pixel[0],
+            "expected blue-tinted submerged pixel: {wet_pixel:?}"
+        );
+
+        // Toggling hide_water must invalidate the cached stamp and reveal warm Sand colour.
+        view.hide_water = true;
+        let dry_stamp = TileStamp {
+            hide_water: true,
+            ..wet_stamp
+        };
+        assert!(view.tile_needs_render((0, 0), dry_stamp));
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let custom = render::RenderCustom {
+                    terrains: &[],
+                    layers: &[],
+                    hide_water: view.hide_water,
+                };
+                view.draw(ctx, ui.painter(), rect, &dim, custom, &overlay);
+            });
+        });
+        assert!(!view.tile_needs_render((0, 0), dry_stamp));
+        let dry_pixel = [view.buf[0], view.buf[1], view.buf[2]];
+        assert!(
+            dry_pixel[0] > dry_pixel[2] + 30,
+            "expected warm sand pixel when hide_water is enabled: {dry_pixel:?}"
         );
     }
 }

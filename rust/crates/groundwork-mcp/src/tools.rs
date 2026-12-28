@@ -583,9 +583,11 @@ impl Server {
             "biomes" => render::View::Biomes,
             other => return Err(format!("unknown view {other:?}; use terrain or biomes")),
         };
+        let hide_water = a.bool("hide_water")?.unwrap_or(false);
         let custom = render::RenderCustom {
             terrains: &world.custom_terrains,
             layers: &world.custom_layers,
+            hide_water,
         };
         let (image, scale) = render::render_view_custom(
             dim,
@@ -600,11 +602,16 @@ impl Server {
         let png = image
             .to_png()
             .map_err(|e| format!("PNG encoding failed: {e}"))?;
+        let water_note = if hide_water {
+            "Water is hidden (dry view), frost is white, void is black."
+        } else {
+            "Water is blue, frost is white, void is black."
+        };
         Ok(Output::Image {
             png,
             text: format!(
                 "{}×{} px, 1 px = {scale} block(s). Top-left pixel is x={}, y={}; x grows right (east), y grows down (south). \
-                 Water is blue, frost is white, void is black.",
+                 {water_note}",
                 image.width, image.height, extent.x0, extent.y0
             ),
         })
@@ -1039,6 +1046,7 @@ pub fn definitions() -> Vec<Value> {
                 "scale": { "type": "integer", "minimum": 1, "description": "Blocks per pixel (raised automatically to fit max_size)" },
                 "max_size": { "type": "integer", "minimum": 64, "maximum": 2048, "description": "Longest image side in pixels (default 512)" },
                 "view": { "type": "string", "enum": ["terrain", "biomes"], "description": "Terrain colours (default) or biome colours" },
+                "hide_water": { "type": "boolean", "description": "Hide water and lava to reveal submerged terrain (default false)" },
             }),
             &[], true),
         tool("export_minecraft", "Export to Minecraft",
@@ -1878,5 +1886,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reverted["smooth_snow"], false);
+    }
+
+    #[test]
+    fn render_preview_supports_hide_water() {
+        let defs = definitions();
+        let preview_def = defs
+            .iter()
+            .find(|t| t["name"] == "render_preview")
+            .expect("render_preview tool schema missing");
+        assert_eq!(
+            preview_def["inputSchema"]["properties"]["hide_water"]["type"],
+            "boolean"
+        );
+
+        let mut s = Server::default();
+        ok(
+            &mut s,
+            "create_world",
+            json!({
+                "name": "Flooded",
+                "width_tiles": 1,
+                "length_tiles": 1,
+                "seed": 1,
+                "hilliness": 0,
+                "base_height": 48,
+                "water_level": 62,
+                "terrain": "sand",
+                "beaches": false,
+            }),
+        );
+
+        let wet = ok(&mut s, "render_preview", json!({ "max_size": 128 }));
+        let dry = ok(
+            &mut s,
+            "render_preview",
+            json!({ "max_size": 128, "hide_water": true }),
+        );
+        assert_eq!(wet["content"][0]["type"], "image");
+        assert_eq!(dry["content"][0]["type"], "image");
+        assert_ne!(
+            wet["content"][0]["data"], dry["content"][0]["data"],
+            "hide_water: true must render a different image than water-visible mode"
+        );
+        assert!(dry["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Water is hidden"));
     }
 }

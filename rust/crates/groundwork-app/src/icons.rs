@@ -51,6 +51,7 @@ pub enum Icon {
     Lock,
     Biome,
     // View, search & status
+    Dry,
     FitView,
     ZoomIn,
     ZoomOut,
@@ -202,6 +203,15 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let tip = vec![p(0.50, 0.12), p(0.76, 0.58), p(0.24, 0.58)];
             painter.add(Shape::convex_polygon(tip, color, Stroke::NONE));
             painter.circle_filled(p(0.50, 0.63), s * 0.26, color);
+        }
+
+        Icon::Dry => {
+            // Crossed-out water droplet for hiding water in the viewport.
+            let drop_col = color.gamma_multiply(0.55);
+            let tip = vec![p(0.50, 0.14), p(0.74, 0.56), p(0.26, 0.56)];
+            painter.add(Shape::convex_polygon(tip, drop_col, Stroke::NONE));
+            painter.circle_filled(p(0.50, 0.61), s * 0.24, drop_col);
+            painter.line_segment([p(0.16, 0.84), p(0.84, 0.16)], stroke);
         }
 
         Icon::Spawn => {
