@@ -4,9 +4,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod blocks;
 mod canvas;
 mod dialogs;
 mod icons;
+mod prefs;
 mod theme;
 mod tools;
 mod widgets;
