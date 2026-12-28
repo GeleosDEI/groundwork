@@ -3,14 +3,18 @@
 use crate::icons::{self, Icon};
 use crate::theme;
 use crate::widgets::{self, terrain_picker};
-use eframe::egui::{self, vec2, RichText};
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Rounding, Sense, Stroke,
+};
 use groundwork_core::custom::DEFAULT_OBJECT_SPARSITY;
 use groundwork_core::generate::GenerateOptions;
 use groundwork_core::layers::{OverlayPattern, OverlayStyle};
 use groundwork_core::{
-    BlockSpec, CustomLayer, CustomObject, CustomObjectLayer, CustomTerrain, DimensionKind,
-    EdgeShape, GroundCoverLayer, MaterialMode, MaterialRow, MixedMaterial, PlantEntry,
-    PlantSpecies, PlantsLayer, Terrain,
+    biomes, BlockSpec, CaveFillMode, CaveLayer, CeilingMode, CollideMode, CustomLayer,
+    CustomObject, CustomObjectLayer, CustomTerrain, DimensionKind, EdgeShape, FloorMode,
+    GroundCoverLayer, LeafDecayMode, MaterialMode, MaterialRow, MixedMaterial, NoiseVariation,
+    ObjectPlacement, OreDistribution, OreEntry, OresLayer, PlantEntry, PlantSpecies, PlantsLayer,
+    ReplaceUnderground, Terrain, WaterlogMode,
 };
 use groundwork_export::{ImportOptions, McVersion, MergeOptions, Outside, ReadOnlyMode};
 use std::path::{Path, PathBuf};
@@ -25,8 +29,11 @@ pub enum Dialog {
     Confirm(PendingAction),
     CustomTerrain(CustomTerrainForm),
     CustomObjectLayer(CustomObjectLayerForm),
+    ObjectAttributes(Box<ObjectAttributesForm>),
     GroundCoverLayer(GroundCoverLayerForm),
     PlantsLayer(PlantsLayerForm),
+    CaveLayer(Box<CaveLayerForm>),
+    OresLayer(OresLayerForm),
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +58,16 @@ pub enum CrudOutcome {
     Cancel,
     Save,
     Delete,
+}
+
+/// Outcome returned by [`CustomObjectLayerForm::show`], including opening an object's attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectLayerOutcome {
+    Open,
+    Cancel,
+    Save,
+    Delete,
+    EditAttributes(usize),
 }
 
 /// Shows `add` in a centred, non-collapsible window over a dimmed backdrop.
@@ -500,6 +517,8 @@ pub struct ExportForm {
     pub overwrite: bool,
     pub version: McVersion,
     pub cpu: CpuUse,
+    /// Unload the editor document and textures while exporting to minimise peak RAM usage.
+    pub free_memory: bool,
 }
 
 /// How hard an export works the processor.
@@ -662,6 +681,7 @@ impl ExportForm {
             overwrite: false,
             version: McVersion::default(),
             cpu: CpuUse::Balanced,
+            free_memory: false,
         }
     }
 
@@ -710,6 +730,19 @@ impl ExportForm {
                 &mut self.overwrite,
                 "Replace a world that's already in this folder",
             );
+            ui.checkbox(
+                &mut self.free_memory,
+                "Unload editor & free memory during export",
+            );
+            if self.free_memory {
+                ui.label(
+                    RichText::new(
+                        "Saves the world first, frees editor RAM and GPU textures while exporting, then offers to reopen or quit.",
+                    )
+                    .small()
+                    .color(theme::MUTED),
+                );
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let ready = !self.path.trim().is_empty();
@@ -1443,14 +1476,14 @@ impl CustomObjectLayerForm {
         }))
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> CrudOutcome {
-        let mut outcome = CrudOutcome::Open;
+    pub fn show(&mut self, ctx: &egui::Context) -> ObjectLayerOutcome {
+        let mut outcome = ObjectLayerOutcome::Open;
         let title = if self.editing_id.is_some() {
             "Edit custom object layer"
         } else {
             "New custom object layer"
         };
-        modal(ctx, title, 540.0, |ui| {
+        modal(ctx, title, 560.0, |ui| {
             egui::Grid::new("custom_obj_header")
                 .num_columns(2)
                 .spacing([14.0, 8.0])
@@ -1500,13 +1533,15 @@ impl CustomObjectLayerForm {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icons::icon_button(ui, Icon::Open, "Import files…", false)
-                        .on_hover_text("Import .nbt, .schem, .schematic, .bo2, or .bo3 structures")
+                        .on_hover_text(
+                            "Import .nbt, .schem, .schematic, .litematic, .bo2, or .bo3 structures",
+                        )
                         .clicked()
                     {
                         if let Some(paths) = rfd::FileDialog::new()
                             .add_filter(
                                 "Custom objects",
-                                &["nbt", "schem", "schematic", "bo2", "bo3"],
+                                &["nbt", "schem", "schematic", "litematic", "bo2", "bo3"],
                             )
                             .pick_files()
                         {
@@ -1529,6 +1564,7 @@ impl CustomObjectLayerForm {
             });
 
             let mut remove_idx: Option<usize> = None;
+            let mut edit_attr_idx: Option<usize> = None;
             egui::ScrollArea::vertical()
                 .id_salt("custom_objects_list")
                 .max_height(240.0)
@@ -1537,7 +1573,7 @@ impl CustomObjectLayerForm {
                     if self.objects.is_empty() {
                         ui.label(
                             RichText::new(
-                                "No objects yet. Click Import files… to add .nbt, .schem, .schematic, .bo2, or .bo3 files.",
+                                "No objects yet. Click Import files… to add .nbt, .schem, .schematic, .litematic, .bo2, or .bo3 files.",
                             )
                             .small()
                             .color(theme::MUTED),
@@ -1580,6 +1616,15 @@ impl CustomObjectLayerForm {
                                                 {
                                                     remove_idx = Some(idx);
                                                 }
+                                                if ui
+                                                    .small_button("Attributes…")
+                                                    .on_hover_text(
+                                                        "Configure offset, placement, collision, leaf decay, and preview",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    edit_attr_idx = Some(idx);
+                                                }
                                             },
                                         );
                                     });
@@ -1607,16 +1652,783 @@ impl CustomObjectLayerForm {
             }
 
             let err = self.validate().err();
-            outcome = show_crud_footer(ui, err.as_deref(), self.editing_id.is_some());
+            let crud = show_crud_footer(ui, err.as_deref(), self.editing_id.is_some());
+            outcome = if let Some(idx) = edit_attr_idx {
+                ObjectLayerOutcome::EditAttributes(idx)
+            } else {
+                match crud {
+                    CrudOutcome::Open => ObjectLayerOutcome::Open,
+                    CrudOutcome::Cancel => ObjectLayerOutcome::Cancel,
+                    CrudOutcome::Save => ObjectLayerOutcome::Save,
+                    CrudOutcome::Delete => ObjectLayerOutcome::Delete,
+                }
+            };
         });
-        if outcome == CrudOutcome::Open
+        if outcome == ObjectLayerOutcome::Open
             && !ctx.memory(|m| m.any_popup_open())
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
-            outcome = CrudOutcome::Cancel;
+            outcome = ObjectLayerOutcome::Cancel;
         }
         outcome
     }
+}
+
+// ---------------------------------------------- custom object attributes --
+
+/// Expanded per-object attributes editor with an interactive isometric voxel preview.
+#[derive(Debug, Clone)]
+pub struct ObjectAttributesForm {
+    pub parent: CustomObjectLayerForm,
+    pub object_index: usize,
+    pub object: CustomObject,
+    pub random_y_enabled: bool,
+    pub random_y_value: u32,
+    pub replace_with_air_enabled: bool,
+    pub replace_with_air_block: String,
+    /// Preview rotation around the vertical Y axis in degrees.
+    pub preview_yaw_deg: f32,
+    /// Preview zoom multiplier (`0.25..=4.0`).
+    pub preview_zoom: f32,
+}
+
+impl ObjectAttributesForm {
+    /// Opens the attributes editor for `parent.objects[object_index]`.
+    pub fn open(parent: CustomObjectLayerForm, object_index: usize) -> Option<Self> {
+        let object = parent.objects.get(object_index)?.clone();
+        let random_y_enabled = object.random_y_variation > 0;
+        let random_y_value = object.random_y_variation.max(1);
+        let replace_with_air_enabled = object.replace_with_air.is_some();
+        let replace_with_air_block = object
+            .replace_with_air
+            .clone()
+            .unwrap_or_else(|| "minecraft:sponge".into());
+        Some(ObjectAttributesForm {
+            parent,
+            object_index,
+            object,
+            random_y_enabled,
+            random_y_value,
+            replace_with_air_enabled,
+            replace_with_air_block,
+            preview_yaw_deg: 45.0,
+            preview_zoom: 1.0,
+        })
+    }
+
+    /// Synchronises toggle-paired UI fields back into `self.object`.
+    pub fn sync_fields(&mut self) {
+        self.object.name = self.object.name.trim().to_owned();
+        if self.object.name.is_empty() {
+            self.object.name = "object".into();
+        }
+        self.object.frequency = self.object.frequency.max(1);
+        self.object.random_y_variation = if self.random_y_enabled {
+            self.random_y_value.clamp(1, 128)
+        } else {
+            0
+        };
+        self.object.replace_with_air = if self.replace_with_air_enabled {
+            let trimmed = self.replace_with_air_block.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(BlockSpec::parse(trimmed).to_string())
+            }
+        } else {
+            None
+        };
+    }
+
+    /// Applies edited attributes into the parent object layer form and returns it.
+    pub fn commit(mut self) -> CustomObjectLayerForm {
+        self.sync_fields();
+        if let Some(slot) = self.parent.objects.get_mut(self.object_index) {
+            *slot = self.object;
+        }
+        self.parent
+    }
+
+    /// Discards edits and returns the unmodified parent object layer form.
+    pub fn cancel(self) -> CustomObjectLayerForm {
+        self.parent
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let mut outcome = Outcome::Open;
+        let max_w = (ctx.screen_rect().width() - 32.0).clamp(560.0, 900.0);
+        let max_h = (ctx.screen_rect().height() - 150.0).clamp(360.0, 560.0);
+
+        modal(ctx, "Object attributes", max_w, |ui| {
+            ui.horizontal_top(|ui| {
+                let left_w = (max_w * 0.56).clamp(320.0, 490.0);
+                let right_w = (ui.available_width() - left_w - 14.0).max(210.0);
+
+                // Left scrollable attributes form.
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("object_attributes_scroll")
+                        .max_height(max_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+
+                            // Name & Offset
+                            egui::Grid::new("obj_attr_basic")
+                                .num_columns(2)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Name");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.object.name)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Offset");
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.object.offset[0])
+                                                .range(-512..=512)
+                                                .prefix("X "),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.object.offset[1])
+                                                .range(-512..=512)
+                                                .prefix("Y "),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.object.offset[2])
+                                                .range(-512..=512)
+                                                .prefix("Z "),
+                                        );
+                                        if ui
+                                            .small_button("Auto")
+                                            .on_hover_text(
+                                                "Center X/Z and rest lowest block on Y = 0",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.object.auto_offset();
+                                        }
+                                        if ui
+                                            .small_button("Zero")
+                                            .on_hover_text("Reset offset to (0, 0, 0)")
+                                            .clicked()
+                                        {
+                                            self.object.zero_offset();
+                                        }
+                                    });
+                                    ui.end_row();
+                                });
+
+                            ui.separator();
+
+                            // Placement & Variation
+                            ui.label(
+                                RichText::new("PLACEMENT")
+                                    .small()
+                                    .strong()
+                                    .color(theme::MUTED),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.radio_value(
+                                    &mut self.object.placement,
+                                    ObjectPlacement::RelativeToTerrain,
+                                    "Relative to terrain",
+                                );
+                                ui.radio_value(
+                                    &mut self.object.placement,
+                                    ObjectPlacement::FixedHeight,
+                                    "Fixed height",
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                let label = match self.object.placement {
+                                    ObjectPlacement::RelativeToTerrain => "Height above terrain",
+                                    ObjectPlacement::FixedHeight => "Fixed Y",
+                                };
+                                ui.label(label);
+                                ui.add(
+                                    egui::DragValue::new(&mut self.object.height_offset)
+                                        .range(-64..=319)
+                                        .suffix(" blocks"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.random_y_enabled, "Random Y variation");
+                                ui.add_enabled(
+                                    self.random_y_enabled,
+                                    egui::DragValue::new(&mut self.random_y_value)
+                                        .range(1..=128)
+                                        .prefix("±")
+                                        .suffix(" blocks"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Relative frequency");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.object.frequency)
+                                        .range(1..=10_000)
+                                        .suffix("%"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.object.random_rotation, "Random rotation");
+                                ui.checkbox(&mut self.object.random_mirror, "Random mirroring");
+                            });
+
+                            ui.separator();
+
+                            // Spawn conditions
+                            ui.label(RichText::new("SPAWN").small().strong().color(theme::MUTED));
+                            egui::Grid::new("obj_attr_spawn")
+                                .num_columns(2)
+                                .spacing([16.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.checkbox(&mut self.object.place_on_land, "on solid land");
+                                    ui.checkbox(&mut self.object.place_on_air, "on air");
+                                    ui.end_row();
+                                    ui.checkbox(&mut self.object.place_under_water, "under water");
+                                    ui.checkbox(&mut self.object.place_on_water, "on water");
+                                    ui.end_row();
+                                    ui.checkbox(&mut self.object.place_under_lava, "under lava");
+                                    ui.checkbox(&mut self.object.place_on_lava, "on lava");
+                                    ui.end_row();
+                                });
+                            ui.checkbox(
+                                &mut self.object.collide_with_fluids,
+                                "Collide with fluids",
+                            );
+
+                            ui.separator();
+
+                            // Collision & Underground replacement
+                            ui.label(
+                                RichText::new("COLLIDE WITH")
+                                    .small()
+                                    .strong()
+                                    .color(theme::MUTED),
+                            );
+                            widgets::segmented(
+                                ui,
+                                &mut self.object.collide_mode,
+                                &[
+                                    (CollideMode::SolidBlocks, "Solid blocks"),
+                                    (CollideMode::AllBlocks, "All blocks"),
+                                    (CollideMode::None, "None"),
+                                ],
+                            );
+
+                            ui.label(
+                                RichText::new("REPLACE UNDERGROUND BLOCKS")
+                                    .small()
+                                    .strong()
+                                    .color(theme::MUTED),
+                            );
+                            widgets::segmented(
+                                ui,
+                                &mut self.object.replace_underground,
+                                &[
+                                    (ReplaceUnderground::Always, "Always"),
+                                    (ReplaceUnderground::IfSolid, "If solid"),
+                                    (ReplaceUnderground::Never, "Never"),
+                                ],
+                            );
+
+                            ui.label(
+                                RichText::new("LEAF BLOCKS SHOULD")
+                                    .small()
+                                    .strong()
+                                    .color(theme::MUTED),
+                            );
+                            widgets::segmented(
+                                ui,
+                                &mut self.object.leaf_decay,
+                                &[
+                                    (LeafDecayMode::AsExported, "Behave as exported"),
+                                    (LeafDecayMode::Persist, "Persist"),
+                                    (LeafDecayMode::Decay, "Decay (natural)"),
+                                ],
+                            );
+
+                            ui.label(
+                                RichText::new("WATERLOGGING SHOULD")
+                                    .small()
+                                    .strong()
+                                    .color(theme::MUTED),
+                            );
+                            widgets::segmented(
+                                ui,
+                                &mut self.object.waterlogging,
+                                &[
+                                    (WaterlogMode::Managed, "Managed by Groundwork"),
+                                    (WaterlogMode::AsExported, "Left as exported"),
+                                ],
+                            );
+
+                            ui.separator();
+
+                            // Replace with air & foundation
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.replace_with_air_enabled, "Replace with air");
+                                ui.add_enabled(
+                                    self.replace_with_air_enabled,
+                                    egui::TextEdit::singleline(&mut self.replace_with_air_block)
+                                        .hint_text("minecraft:sponge")
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                            ui.checkbox(
+                                &mut self.object.extend_foundation,
+                                "Extend foundation to ground",
+                            );
+                        });
+                });
+
+                ui.add_space(10.0);
+
+                // Right interactive isometric preview pane.
+                ui.vertical(|ui| {
+                    ui.set_width(right_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("ISOMETRIC PREVIEW")
+                                .small()
+                                .strong()
+                                .color(theme::MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let [w, h, l] = self.object.dimensions;
+                            ui.label(
+                                RichText::new(format!("{w}×{h}×{l}"))
+                                    .small()
+                                    .color(theme::MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let preview_h = (max_h - 68.0).max(240.0);
+                    paint_object_isometric_preview(
+                        ui,
+                        &self.object,
+                        vec2(right_w, preview_h),
+                        &mut self.preview_yaw_deg,
+                        self.preview_zoom,
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui
+                            .small_button("⟲ -45°")
+                            .on_hover_text("Rotate left")
+                            .clicked()
+                        {
+                            self.preview_yaw_deg = (self.preview_yaw_deg - 45.0).rem_euclid(360.0);
+                        }
+                        if ui
+                            .small_button("⟳ +45°")
+                            .on_hover_text("Rotate right")
+                            .clicked()
+                        {
+                            self.preview_yaw_deg = (self.preview_yaw_deg + 45.0).rem_euclid(360.0);
+                        }
+                        if ui.small_button("Zoom −").clicked() {
+                            self.preview_zoom = (self.preview_zoom / 1.25).clamp(0.25, 4.0);
+                        }
+                        if ui.small_button("Zoom +").clicked() {
+                            self.preview_zoom = (self.preview_zoom * 1.25).clamp(0.25, 4.0);
+                        }
+                        if ui.small_button("Reset").clicked() {
+                            self.preview_yaw_deg = 45.0;
+                            self.preview_zoom = 1.0;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{} blocks · drag preview to rotate · green grid = Y 0",
+                            self.object.blocks.len()
+                        ))
+                        .small()
+                        .color(theme::MUTED),
+                    );
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "OK").clicked() {
+                    outcome = Outcome::Accept(());
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Outcome::Cancel;
+                }
+            });
+        });
+        if matches!(outcome, Outcome::Open)
+            && !ctx.memory(|m| m.any_popup_open())
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            outcome = Outcome::Cancel;
+        }
+        outcome
+    }
+}
+
+/// Paints an interactive isometric voxel preview of `object`, striding large schematics so
+/// rendering stays smooth at 60 fps.
+fn paint_object_isometric_preview(
+    ui: &mut egui::Ui,
+    object: &CustomObject,
+    size: egui::Vec2,
+    yaw_deg: &mut f32,
+    zoom: f32,
+) {
+    const MAX_VOXELS: usize = 4_000;
+
+    let (rect, response) = ui.allocate_exact_size(size, Sense::drag());
+    if response.dragged() {
+        *yaw_deg = (*yaw_deg + response.drag_delta().x * 0.8).rem_euclid(360.0);
+    }
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let painter = ui.painter_at(rect);
+    painter.rect(
+        rect,
+        Rounding::same(8.0),
+        theme::BG,
+        Stroke::new(1.0_f32, theme::BORDER),
+    );
+
+    if object.blocks.is_empty() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Empty object (0 blocks)",
+            FontId::proportional(13.0),
+            theme::MUTED,
+        );
+        return;
+    }
+
+    let [ox, oy, oz] = object.offset;
+    let stride = object.blocks.len().div_ceil(MAX_VOXELS).max(1);
+
+    // Compute world-space bounds after applying offset so the object frames cleanly.
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+    for b in object.blocks.iter().step_by(stride) {
+        let x = (b.dx + ox) as f32;
+        let y = (b.dy + oy) as f32;
+        let z = (b.dz + oz) as f32;
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+        min_z = min_z.min(z);
+        max_z = max_z.max(z);
+    }
+    let center_x = (min_x + max_x) * 0.5;
+    let center_y = (min_y + max_y) * 0.5;
+    let center_z = (min_z + max_z) * 0.5;
+    let span_xz = ((max_x - min_x + 1.0).hypot(max_z - min_z + 1.0)).max(2.0);
+    let span_y = (max_y - min_y + 1.0).max(2.0);
+    let fit_w = (rect.width() * 0.78) / (span_xz * 1.45);
+    let fit_h = (rect.height() * 0.74) / (span_xz * 0.65 + span_y * 1.15);
+    let unit = fit_w.min(fit_h).clamp(1.2, 22.0) * zoom;
+
+    let (sin_y, cos_y) = yaw_deg.to_radians().sin_cos();
+    let project = |x: f32, y: f32, z: f32| -> (Pos2, f32) {
+        let lx = x - center_x;
+        let ly = y - center_y;
+        let lz = z - center_z;
+        let rx = lx * cos_y - lz * sin_y;
+        let rz = lx * sin_y + lz * cos_y;
+        let sx = rect.center().x + (rx - rz) * unit * 0.866;
+        let sy = rect.center().y + (rx + rz) * unit * 0.46 - ly * unit * 0.92;
+        (pos2(sx, sy), rx + rz)
+    };
+
+    // Subtle ground reference plane at Y = 0 (showing where the surface sits after Offset).
+    let half_grid = ((max_x - min_x).max(max_z - min_z) * 0.65).clamp(3.0, 24.0);
+    let grid_stroke = Stroke::new(1.0_f32, theme::ACCENT.gamma_multiply(0.28));
+    let corners = [
+        project(center_x - half_grid, 0.0, center_z - half_grid).0,
+        project(center_x + half_grid, 0.0, center_z - half_grid).0,
+        project(center_x + half_grid, 0.0, center_z + half_grid).0,
+        project(center_x - half_grid, 0.0, center_z + half_grid).0,
+    ];
+    painter.add(egui::Shape::closed_line(corners.to_vec(), grid_stroke));
+    let (origin_pt, _) = project(0.0, 0.0, 0.0);
+    painter.circle_filled(origin_pt, 3.0, theme::ACCENT);
+
+    // Collect projected voxels and sort back-to-front by painter's depth.
+    struct VoxelDraw {
+        depth: f32,
+        y: f32,
+        screen: Pos2,
+        colour: Color32,
+    }
+    let mut voxels: Vec<VoxelDraw> = Vec::with_capacity(object.blocks.len() / stride + 1);
+    for b in object.blocks.iter().step_by(stride) {
+        let x = (b.dx + ox) as f32;
+        let y = (b.dy + oy) as f32;
+        let z = (b.dz + oz) as f32;
+        let (screen, depth) = project(x, y, z);
+        voxels.push(VoxelDraw {
+            depth,
+            y,
+            screen,
+            colour: block_preview_colour(&b.block),
+        });
+    }
+    voxels.sort_by(|a, b| {
+        a.depth
+            .total_cmp(&b.depth)
+            .then_with(|| a.y.total_cmp(&b.y))
+    });
+
+    let dx = unit * 0.866;
+    let dy = unit * 0.46;
+    let dh = unit * 0.92;
+    let detailed = unit >= 2.6;
+    let edge = Stroke::new(0.5_f32, Color32::from_black_alpha(65));
+
+    for v in voxels {
+        let c = v.screen;
+        if detailed {
+            let top_col = shade_color(v.colour, 1.12);
+            let left_col = shade_color(v.colour, 0.86);
+            let right_col = shade_color(v.colour, 0.68);
+            let top = vec![
+                pos2(c.x, c.y - dh),
+                pos2(c.x + dx, c.y - dh + dy),
+                pos2(c.x, c.y - dh + dy * 2.0),
+                pos2(c.x - dx, c.y - dh + dy),
+            ];
+            let left = vec![
+                pos2(c.x - dx, c.y - dh + dy),
+                pos2(c.x, c.y - dh + dy * 2.0),
+                pos2(c.x, c.y + dy * 2.0),
+                pos2(c.x - dx, c.y + dy),
+            ];
+            let right = vec![
+                pos2(c.x + dx, c.y - dh + dy),
+                pos2(c.x, c.y - dh + dy * 2.0),
+                pos2(c.x, c.y + dy * 2.0),
+                pos2(c.x + dx, c.y + dy),
+            ];
+            painter.add(egui::Shape::convex_polygon(left, left_col, edge));
+            painter.add(egui::Shape::convex_polygon(right, right_col, edge));
+            painter.add(egui::Shape::convex_polygon(top, top_col, edge));
+        } else {
+            let r = (unit * 0.9).max(1.5);
+            painter.rect_filled(
+                Rect::from_center_size(c, vec2(r * 1.6, r * 1.6)),
+                0.0,
+                v.colour,
+            );
+        }
+    }
+
+    if stride > 1 {
+        painter.text(
+            pos2(rect.left() + 8.0, rect.bottom() - 8.0),
+            Align2::LEFT_BOTTOM,
+            format!("Sampled 1/{stride} blocks"),
+            FontId::proportional(10.5),
+            theme::MUTED,
+        );
+    }
+}
+
+fn shade_color(c: Color32, factor: f32) -> Color32 {
+    Color32::from_rgb(
+        ((c.r() as f32 * factor).clamp(0.0, 255.0)) as u8,
+        ((c.g() as f32 * factor).clamp(0.0, 255.0)) as u8,
+        ((c.b() as f32 * factor).clamp(0.0, 255.0)) as u8,
+    )
+}
+
+/// Colour heuristic for isometric block previews based on Minecraft block names.
+pub fn block_preview_colour(block_id: &str) -> Color32 {
+    let base = block_id
+        .split('[')
+        .next()
+        .unwrap_or(block_id)
+        .trim()
+        .to_ascii_lowercase();
+    let name = base.strip_prefix("minecraft:").unwrap_or(&base);
+
+    // Foliage & leaves
+    if name.contains("cherry_leaves") || name.contains("pink_petals") {
+        return Color32::from_rgb(0xf2, 0xa2, 0xc2);
+    }
+    if name.contains("spruce_leaves") {
+        return Color32::from_rgb(0x3a, 0x6b, 0x45);
+    }
+    if name.contains("birch_leaves") {
+        return Color32::from_rgb(0x6b, 0x9d, 0x4e);
+    }
+    if name.contains("leaves")
+        || name.contains("moss")
+        || name.contains("grass")
+        || name.contains("vine")
+        || name.contains("azalea")
+        || name.contains("fern")
+    {
+        return Color32::from_rgb(0x4b, 0x8f, 0x3b);
+    }
+
+    // Timber, logs & planks
+    if name.contains("birch")
+        && (name.contains("log") || name.contains("wood") || name.contains("plank"))
+    {
+        return Color32::from_rgb(0xd4, 0xc7, 0xa1);
+    }
+    if name.contains("spruce") || name.contains("dark_oak") {
+        return Color32::from_rgb(0x52, 0x38, 0x22);
+    }
+    if name.contains("crimson") {
+        return Color32::from_rgb(0x7d, 0x2a, 0x42);
+    }
+    if name.contains("warped") {
+        return Color32::from_rgb(0x28, 0x7c, 0x76);
+    }
+    if name.contains("log")
+        || name.contains("wood")
+        || name.contains("plank")
+        || name.contains("stem")
+        || name.contains("fence")
+        || name.contains("slab") && name.contains("oak")
+    {
+        return Color32::from_rgb(0x7c, 0x56, 0x32);
+    }
+
+    // Fluids, ice & light sources
+    if name.contains("water") {
+        return Color32::from_rgb(0x32, 0x7a, 0xd8);
+    }
+    if name.contains("ice") {
+        return Color32::from_rgb(0x9b, 0xd4, 0xf5);
+    }
+    if name.contains("lava") || name.contains("magma") {
+        return Color32::from_rgb(0xe8, 0x5c, 0x1a);
+    }
+    if name.contains("glowstone")
+        || name.contains("lantern")
+        || name.contains("shroomlight")
+        || name.contains("torch")
+        || name.contains("gold")
+    {
+        return Color32::from_rgb(0xe5, 0xc1, 0x45);
+    }
+
+    // Dyed terracotta, concrete, wool, glass
+    if name.contains("terracotta")
+        || name.contains("concrete")
+        || name.contains("wool")
+        || name.contains("glass")
+    {
+        if name.starts_with("red_") {
+            return Color32::from_rgb(0xa8, 0x36, 0x32);
+        }
+        if name.starts_with("orange_") {
+            return Color32::from_rgb(0xd4, 0x72, 0x2a);
+        }
+        if name.starts_with("yellow_") {
+            return Color32::from_rgb(0xdc, 0xb8, 0x38);
+        }
+        if name.starts_with("lime_") {
+            return Color32::from_rgb(0x6e, 0xb8, 0x32);
+        }
+        if name.starts_with("green_") {
+            return Color32::from_rgb(0x46, 0x6e, 0x2e);
+        }
+        if name.starts_with("cyan_") {
+            return Color32::from_rgb(0x2d, 0x82, 0x8c);
+        }
+        if name.starts_with("light_blue_") {
+            return Color32::from_rgb(0x62, 0xa8, 0xd8);
+        }
+        if name.starts_with("blue_") {
+            return Color32::from_rgb(0x36, 0x52, 0xa8);
+        }
+        if name.starts_with("purple_") {
+            return Color32::from_rgb(0x78, 0x3e, 0xa2);
+        }
+        if name.starts_with("magenta_") {
+            return Color32::from_rgb(0xb2, 0x48, 0xa2);
+        }
+        if name.starts_with("pink_") {
+            return Color32::from_rgb(0xdc, 0x84, 0xa2);
+        }
+        if name.starts_with("brown_") {
+            return Color32::from_rgb(0x6e, 0x46, 0x2c);
+        }
+        if name.starts_with("black_") {
+            return Color32::from_rgb(0x24, 0x26, 0x2b);
+        }
+        if name.starts_with("gray_") {
+            return Color32::from_rgb(0x52, 0x56, 0x5e);
+        }
+        if name.starts_with("light_gray_") {
+            return Color32::from_rgb(0x9a, 0x9d, 0xa4);
+        }
+        if name.starts_with("white_") {
+            return Color32::from_rgb(0xdc, 0xde, 0xe2);
+        }
+        if name.contains("terracotta") {
+            return Color32::from_rgb(0x9c, 0x5e, 0x46);
+        }
+    }
+
+    // Terrain & stone
+    if name.contains("red_sand") {
+        return Color32::from_rgb(0xc0, 0x68, 0x32);
+    }
+    if name.contains("sand") {
+        return Color32::from_rgb(0xd8, 0xc8, 0x94);
+    }
+    if name.contains("snow") || name.contains("quartz") || name.contains("calcite") {
+        return Color32::from_rgb(0xe8, 0xec, 0xf2);
+    }
+    if name.contains("dirt") || name.contains("podzol") || name.contains("mud") {
+        return Color32::from_rgb(0x7e, 0x5a, 0x3c);
+    }
+    if name.contains("deepslate")
+        || name.contains("blackstone")
+        || name.contains("basalt")
+        || name.contains("obsidian")
+    {
+        return Color32::from_rgb(0x46, 0x4a, 0x54);
+    }
+    if name.contains("brick") {
+        return Color32::from_rgb(0x96, 0x4b, 0x42);
+    }
+    if name.contains("copper") {
+        return Color32::from_rgb(0xb8, 0x6a, 0x4b);
+    }
+    if name.contains("prismarine") {
+        return Color32::from_rgb(0x52, 0x9a, 0x8e);
+    }
+    if name.contains("stone")
+        || name.contains("cobble")
+        || name.contains("andesite")
+        || name.contains("diorite")
+        || name.contains("granite")
+        || name.contains("gravel")
+        || name.contains("tuff")
+    {
+        return Color32::from_rgb(0x88, 0x8c, 0x94);
+    }
+
+    Color32::from_rgb(0x7a, 0x84, 0x96)
 }
 
 // --------------------------------------------------- ground cover layer --
@@ -2061,6 +2873,1201 @@ impl PlantsLayerForm {
     }
 }
 
+// ------------------------------------------------------ cave/tunnel layer --
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaveFillKind {
+    CaveAir,
+    Air,
+    Light,
+    Custom,
+}
+
+/// WorldPainter-style Cave/Tunnel layer editor with live vertical cross-section preview.
+#[derive(Debug, Clone)]
+pub struct CaveLayerForm {
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub colour: [u8; 3],
+    pub pattern: OverlayPattern,
+    pub ceiling_mode: CeilingMode,
+    pub ceiling_level: i32,
+    pub ceiling_min: i32,
+    pub ceiling_max: i32,
+    pub ceiling_variation: NoiseVariation,
+    pub ceiling_has_material: bool,
+    pub ceiling_material: MixedMaterial,
+    pub floor_mode: FloorMode,
+    pub floor_level: i32,
+    pub floor_min: i32,
+    pub floor_max: i32,
+    pub floor_variation: NoiseVariation,
+    pub floor_has_material: bool,
+    pub floor_material: MixedMaterial,
+    pub wall_bottom_width: u32,
+    pub wall_top_width: u32,
+    pub wall_has_material: bool,
+    pub wall_material: MixedMaterial,
+    pub biome: u8,
+    pub remove_water_or_lava: bool,
+    pub flood: bool,
+    pub flood_level: i32,
+    pub flood_with_lava: bool,
+    pub fill_kind: CaveFillKind,
+    pub fill_light: u8,
+    pub fill_material: MixedMaterial,
+}
+
+impl Default for CaveLayerForm {
+    fn default() -> Self {
+        let mut form = Self::from_cave(&CaveLayer::new("", "Custom Cave"), None);
+        form.editing_id = None;
+        form
+    }
+}
+
+impl CaveLayerForm {
+    fn from_cave(layer: &CaveLayer, editing_id: Option<String>) -> Self {
+        let (fill_kind, fill_light, fill_material) = match &layer.fill {
+            CaveFillMode::CaveAir => (
+                CaveFillKind::CaveAir,
+                15,
+                MixedMaterial::simple("minecraft:glass"),
+            ),
+            CaveFillMode::Air => (
+                CaveFillKind::Air,
+                15,
+                MixedMaterial::simple("minecraft:glass"),
+            ),
+            CaveFillMode::Light(level) => (
+                CaveFillKind::Light,
+                (*level).min(15),
+                MixedMaterial::simple("minecraft:glass"),
+            ),
+            CaveFillMode::Custom(mat) => (CaveFillKind::Custom, 15, mat.clone()),
+        };
+        CaveLayerForm {
+            editing_id,
+            name: layer.name.clone(),
+            colour: layer.colour,
+            pattern: layer.pattern,
+            ceiling_mode: layer.ceiling_mode,
+            ceiling_level: layer.ceiling_level,
+            ceiling_min: layer.ceiling_min,
+            ceiling_max: layer.ceiling_max,
+            ceiling_variation: layer.ceiling_variation,
+            ceiling_has_material: layer.ceiling_material.is_some(),
+            ceiling_material: layer
+                .ceiling_material
+                .clone()
+                .unwrap_or_else(|| MixedMaterial::simple("minecraft:stone")),
+            floor_mode: layer.floor_mode,
+            floor_level: layer.floor_level,
+            floor_min: layer.floor_min,
+            floor_max: layer.floor_max,
+            floor_variation: layer.floor_variation,
+            floor_has_material: layer.floor_material.is_some(),
+            floor_material: layer
+                .floor_material
+                .clone()
+                .unwrap_or_else(|| MixedMaterial::simple("minecraft:moss_block")),
+            wall_bottom_width: layer.wall_bottom_width,
+            wall_top_width: layer.wall_top_width,
+            wall_has_material: layer.wall_material.is_some(),
+            wall_material: layer
+                .wall_material
+                .clone()
+                .unwrap_or_else(|| MixedMaterial::simple("minecraft:deepslate")),
+            biome: layer.biome,
+            remove_water_or_lava: layer.remove_water_or_lava,
+            flood: layer.flood,
+            flood_level: layer.flood_level,
+            flood_with_lava: layer.flood_with_lava,
+            fill_kind,
+            fill_light,
+            fill_material,
+        }
+    }
+
+    pub fn from_existing(layer: &CaveLayer) -> Self {
+        Self::from_cave(layer, Some(layer.id.clone()))
+    }
+
+    /// Resets cave geometry, materials, and options back to [`CaveLayer::new`] defaults,
+    /// preserving the editing identity and display name.
+    pub fn reset(&mut self) {
+        let editing_id = self.editing_id.clone();
+        let name = self.name.clone();
+        let defaults = CaveLayer::new(editing_id.as_deref().unwrap_or(""), name);
+        *self = Self::from_cave(&defaults, editing_id);
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("Enter a name for this cave/tunnel layer.".into());
+        }
+        if self.ceiling_has_material {
+            validate_mixed_material(&self.ceiling_material)?;
+        }
+        if self.floor_has_material {
+            validate_mixed_material(&self.floor_material)?;
+        }
+        if self.wall_has_material {
+            validate_mixed_material(&self.wall_material)?;
+        }
+        if self.fill_kind == CaveFillKind::Custom {
+            validate_mixed_material(&self.fill_material)?;
+        }
+        Ok(())
+    }
+
+    /// Builds a [`CaveLayer`] snapshot for live cross-section evaluation or saving.
+    pub fn to_cave_layer(&self, id: String) -> CaveLayer {
+        let (c_min, c_max) = (
+            self.ceiling_min.min(self.ceiling_max).clamp(-64, 319),
+            self.ceiling_min.max(self.ceiling_max).clamp(-64, 319),
+        );
+        let (f_min, f_max) = (
+            self.floor_min.min(self.floor_max).clamp(-64, 319),
+            self.floor_min.max(self.floor_max).clamp(-64, 319),
+        );
+        let clamp_var = |v: NoiseVariation| NoiseVariation {
+            range: v.range.min(128),
+            scale: v.scale.clamp(1.0, 2000.0),
+            roughness: v.roughness.min(10),
+        };
+        let fill = match self.fill_kind {
+            CaveFillKind::CaveAir => CaveFillMode::CaveAir,
+            CaveFillKind::Air => CaveFillMode::Air,
+            CaveFillKind::Light => CaveFillMode::Light(self.fill_light.min(15)),
+            CaveFillKind::Custom => {
+                CaveFillMode::Custom(normalize_mixed_material(&self.fill_material))
+            }
+        };
+        CaveLayer {
+            id,
+            name: self.name.trim().to_owned(),
+            colour: self.colour,
+            pattern: self.pattern,
+            ceiling_mode: self.ceiling_mode,
+            ceiling_level: self.ceiling_level.clamp(-64, 384),
+            ceiling_min: c_min,
+            ceiling_max: c_max,
+            ceiling_variation: clamp_var(self.ceiling_variation),
+            ceiling_material: self
+                .ceiling_has_material
+                .then(|| normalize_mixed_material(&self.ceiling_material)),
+            floor_mode: self.floor_mode,
+            floor_level: self.floor_level.clamp(-64, 384),
+            floor_min: f_min,
+            floor_max: f_max,
+            floor_variation: clamp_var(self.floor_variation),
+            floor_material: self
+                .floor_has_material
+                .then(|| normalize_mixed_material(&self.floor_material)),
+            wall_bottom_width: self.wall_bottom_width.min(64),
+            wall_top_width: self.wall_top_width.min(64),
+            wall_material: self
+                .wall_has_material
+                .then(|| normalize_mixed_material(&self.wall_material)),
+            biome: self.biome,
+            remove_water_or_lava: self.remove_water_or_lava,
+            flood: self.flood,
+            flood_level: self.flood_level.clamp(-64, 319),
+            flood_with_lava: self.flood_with_lava,
+            fill,
+        }
+    }
+
+    pub fn to_custom_layer(&self, id: String) -> Result<CustomLayer, String> {
+        self.validate()?;
+        Ok(CustomLayer::Cave(self.to_cave_layer(id)))
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> CrudOutcome {
+        let mut outcome = CrudOutcome::Open;
+        let title = if self.editing_id.is_some() {
+            "Configure Cave/Tunnel Layer"
+        } else {
+            "New Cave/Tunnel Layer"
+        };
+        let max_w = (ctx.screen_rect().width() - 32.0).clamp(640.0, 940.0);
+        let max_h = (ctx.screen_rect().height() - 160.0).clamp(380.0, 560.0);
+
+        modal(ctx, title, max_w, |ui| {
+            ui.horizontal_top(|ui| {
+                let left_w = (max_w * 0.54).clamp(340.0, 500.0);
+                let right_w = (ui.available_width() - left_w - 14.0).max(240.0);
+
+                // Left scrollable configuration form.
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("cave_layer_form_scroll")
+                        .max_height(max_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+
+                            // General: Name, Colour, Pattern
+                            egui::Grid::new("cave_header")
+                                .num_columns(2)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Name");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.name)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.end_row();
+                                    ui.label("Colour");
+                                    ui.horizontal(|ui| {
+                                        ui.color_edit_button_srgb(&mut self.colour);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "#{:02X}{:02X}{:02X}",
+                                                self.colour[0], self.colour[1], self.colour[2]
+                                            ))
+                                            .small()
+                                            .color(theme::MUTED),
+                                        );
+                                    });
+                                    ui.end_row();
+                                });
+                            show_overlay_pattern_editor(ui, &mut self.pattern, self.colour);
+
+                            ui.add_space(2.0);
+                            // Ceiling section
+                            theme::card(ui, "Ceiling", |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.radio_value(
+                                        &mut self.ceiling_mode,
+                                        CeilingMode::FixedHeightAboveFloor,
+                                        "Fixed height above floor",
+                                    );
+                                    ui.radio_value(
+                                        &mut self.ceiling_mode,
+                                        CeilingMode::FixedLevel,
+                                        "Fixed level",
+                                    );
+                                    ui.radio_value(
+                                        &mut self.ceiling_mode,
+                                        CeilingMode::FixedDepth,
+                                        "Fixed depth",
+                                    );
+                                    ui.radio_value(
+                                        &mut self.ceiling_mode,
+                                        CeilingMode::OppositeOfTerrain,
+                                        "Opposite of terrain",
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Level");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.ceiling_level)
+                                            .range(-64..=384),
+                                    );
+                                    ui.label("Absolute min");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.ceiling_min)
+                                            .range(-64..=319),
+                                    );
+                                    ui.label("max");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.ceiling_max)
+                                            .range(-64..=319),
+                                    );
+                                });
+                                show_noise_variation_row(ui, &mut self.ceiling_variation);
+                                let mut none_mat = !self.ceiling_has_material;
+                                ui.horizontal(|ui| {
+                                    ui.label("Material");
+                                    if ui.checkbox(&mut none_mat, "None").changed() {
+                                        self.ceiling_has_material = !none_mat;
+                                    }
+                                });
+                                if self.ceiling_has_material {
+                                    show_mixed_material_editor(
+                                        ui,
+                                        "cave_ceiling_mat",
+                                        &mut self.ceiling_material,
+                                    );
+                                }
+                            });
+
+                            // Floor section
+                            theme::card(ui, "Floor", |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.radio_value(
+                                        &mut self.floor_mode,
+                                        FloorMode::FixedLevel,
+                                        "Fixed level",
+                                    );
+                                    ui.radio_value(
+                                        &mut self.floor_mode,
+                                        FloorMode::FixedDepth,
+                                        "Fixed depth",
+                                    );
+                                    ui.radio_value(
+                                        &mut self.floor_mode,
+                                        FloorMode::OppositeOfTerrain,
+                                        "Opposite of terrain",
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Level");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.floor_level)
+                                            .range(-64..=384),
+                                    );
+                                    ui.label("Absolute min");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.floor_min).range(-64..=319),
+                                    );
+                                    ui.label("max");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.floor_max).range(-64..=319),
+                                    );
+                                });
+                                show_noise_variation_row(ui, &mut self.floor_variation);
+                                let mut none_mat = !self.floor_has_material;
+                                ui.horizontal(|ui| {
+                                    ui.label("Material");
+                                    if ui.checkbox(&mut none_mat, "None").changed() {
+                                        self.floor_has_material = !none_mat;
+                                    }
+                                });
+                                if self.floor_has_material {
+                                    show_mixed_material_editor(
+                                        ui,
+                                        "cave_floor_mat",
+                                        &mut self.floor_material,
+                                    );
+                                }
+                            });
+
+                            // Walls section
+                            theme::card(ui, "Walls", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Bottom width");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.wall_bottom_width)
+                                            .range(0..=64)
+                                            .suffix(" blocks"),
+                                    );
+                                    ui.label("Top width");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.wall_top_width)
+                                            .range(0..=64)
+                                            .suffix(" blocks"),
+                                    );
+                                });
+                                let mut none_mat = !self.wall_has_material;
+                                ui.horizontal(|ui| {
+                                    ui.label("Material");
+                                    if ui.checkbox(&mut none_mat, "None").changed() {
+                                        self.wall_has_material = !none_mat;
+                                    }
+                                });
+                                if self.wall_has_material {
+                                    show_mixed_material_editor(
+                                        ui,
+                                        "cave_wall_mat",
+                                        &mut self.wall_material,
+                                    );
+                                }
+                            });
+
+                            // Options section
+                            theme::card(ui, "Options", |ui| {
+                                let biome_label = if self.biome == biomes::BIOME_AUTO {
+                                    "None (unchanged)".to_owned()
+                                } else {
+                                    biomes::display_name(self.biome)
+                                        .unwrap_or("Unknown")
+                                        .to_owned()
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label("Biome");
+                                    egui::ComboBox::from_id_salt("cave_biome_picker")
+                                        .selected_text(biome_label)
+                                        .width(220.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.biome,
+                                                biomes::BIOME_AUTO,
+                                                "None (unchanged)",
+                                            );
+                                            for entry in biomes::catalogue() {
+                                                ui.selectable_value(
+                                                    &mut self.biome,
+                                                    entry.id,
+                                                    &entry.name,
+                                                );
+                                            }
+                                        });
+                                });
+
+                                ui.checkbox(
+                                    &mut self.remove_water_or_lava,
+                                    "Remove water or lava",
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.flood, "Flood the caves/tunnels");
+                                    ui.add_enabled(
+                                        self.flood,
+                                        egui::DragValue::new(&mut self.flood_level)
+                                            .range(-64..=319)
+                                            .prefix("Level "),
+                                    );
+                                    ui.add_enabled(
+                                        self.flood,
+                                        egui::Checkbox::new(
+                                            &mut self.flood_with_lava,
+                                            "Flood with lava",
+                                        ),
+                                    );
+                                });
+
+                                ui.label(RichText::new("Fill with").small().color(theme::MUTED));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.radio_value(
+                                        &mut self.fill_kind,
+                                        CaveFillKind::CaveAir,
+                                        "Cave air",
+                                    );
+                                    ui.radio_value(&mut self.fill_kind, CaveFillKind::Air, "Air");
+                                    ui.radio_value(
+                                        &mut self.fill_kind,
+                                        CaveFillKind::Light,
+                                        "Light",
+                                    );
+                                    if self.fill_kind == CaveFillKind::Light {
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.fill_light)
+                                                .range(0..=15)
+                                                .prefix("level "),
+                                        );
+                                    }
+                                    ui.radio_value(
+                                        &mut self.fill_kind,
+                                        CaveFillKind::Custom,
+                                        "Custom",
+                                    );
+                                });
+                                if self.fill_kind == CaveFillKind::Custom {
+                                    show_mixed_material_editor(
+                                        ui,
+                                        "cave_fill_mat",
+                                        &mut self.fill_material,
+                                    );
+                                }
+                            });
+                        });
+                });
+
+                ui.add_space(10.0);
+
+                // Right live vertical cross-section preview.
+                ui.vertical(|ui| {
+                    ui.set_width(right_w);
+                    ui.label(
+                        RichText::new("CROSS-SECTION PREVIEW")
+                            .small()
+                            .strong()
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(4.0);
+                    let preview_layer = self.to_cave_layer("preview".into());
+                    let preview_h = (max_h - 46.0).max(260.0);
+                    paint_cave_cross_section(ui, &preview_layer, vec2(right_w, preview_h));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Synthetic valley-to-mountain profile (sea level Y=62, stone/deepslate at Y=0).",
+                        )
+                        .small()
+                        .color(theme::MUTED),
+                    );
+                });
+            });
+
+            let err = self.validate().err();
+            if let Some(err) = err.as_deref() {
+                ui.label(RichText::new(err).small().color(theme::DANGER));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled_ui(err.is_none(), |ui| theme::primary_button(ui, "Save"))
+                    .inner
+                    .clicked()
+                {
+                    outcome = CrudOutcome::Save;
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = CrudOutcome::Cancel;
+                }
+                if ui
+                    .button("Reset")
+                    .on_hover_text("Reset cave parameters to defaults")
+                    .clicked()
+                {
+                    self.reset();
+                }
+                if self.editing_id.is_some() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(
+                                RichText::new("Delete").color(theme::DANGER),
+                            ))
+                            .clicked()
+                        {
+                            outcome = CrudOutcome::Delete;
+                        }
+                    });
+                }
+            });
+        });
+        if outcome == CrudOutcome::Open
+            && !ctx.memory(|m| m.any_popup_open())
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            outcome = CrudOutcome::Cancel;
+        }
+        outcome
+    }
+}
+
+fn show_noise_variation_row(ui: &mut egui::Ui, var: &mut NoiseVariation) {
+    ui.horizontal(|ui| {
+        ui.label("Variation");
+        ui.add(
+            egui::DragValue::new(&mut var.range)
+                .range(0..=128)
+                .prefix("±")
+                .suffix(" blk"),
+        )
+        .on_hover_text("Noise height variation amplitude in blocks");
+        ui.add(
+            egui::DragValue::new(&mut var.scale)
+                .range(10.0..=1000.0)
+                .speed(5.0)
+                .max_decimals(0)
+                .prefix("scale ")
+                .suffix("%"),
+        )
+        .on_hover_text("Horizontal noise wavelength percentage");
+        ui.add(
+            egui::DragValue::new(&mut var.roughness)
+                .range(0..=10)
+                .prefix("rough "),
+        )
+        .on_hover_text("Noise roughness (0 = smooth, 10 = craggy)");
+    });
+}
+
+/// Renders a live vertical cross-section preview of `cave` across a synthetic valley-to-mountain
+/// terrain profile (`Y = -64..=320`, sea level `Y = 62`) using [`CaveLayer::eval_column`].
+fn paint_cave_cross_section(ui: &mut egui::Ui, cave: &CaveLayer, size: egui::Vec2) {
+    const MIN_Y: f32 = -64.0;
+    const MAX_Y: f32 = 320.0;
+    const WATER_Y: i32 = 62;
+    const COLS: usize = 160;
+    const MASK_START: usize = 14;
+    const MASK_END: usize = 146;
+
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let painter = ui.painter_at(rect);
+    painter.rect(
+        rect,
+        Rounding::same(8.0),
+        Color32::from_rgb(0x16, 0x20, 0x33),
+        Stroke::new(1.0_f32, theme::BORDER),
+    );
+
+    let axis_w = 34.0;
+    let plot = Rect::from_min_max(
+        pos2(rect.left() + axis_w, rect.top() + 8.0),
+        pos2(rect.right() - 8.0, rect.bottom() - 8.0),
+    );
+    let y_to_px = |y: f32| -> f32 {
+        let t = ((y - MIN_Y) / (MAX_Y - MIN_Y)).clamp(0.0, 1.0);
+        plot.bottom() - t * plot.height()
+    };
+
+    // Sky backdrop inside the plot area.
+    painter.rect_filled(
+        plot,
+        Rounding::same(4.0),
+        Color32::from_rgb(0x1b, 0x2a, 0x42),
+    );
+
+    let col_w = plot.width() / COLS as f32;
+
+    let sky_water = Color32::from_rgb(0x28, 0x6c, 0xc2);
+    let grass_col = Color32::from_rgb(0x4b, 0x8f, 0x3c);
+    let snow_col = Color32::from_rgb(0xdc, 0xe6, 0xf2);
+    let dirt_col = Color32::from_rgb(0x7c, 0x56, 0x36);
+    let stone_col = Color32::from_rgb(0x6d, 0x73, 0x7e);
+    let deepslate_col = Color32::from_rgb(0x42, 0x47, 0x52);
+
+    let cave_interior_col = match &cave.fill {
+        CaveFillMode::CaveAir => Color32::from_rgb(0x0f, 0x11, 0x17),
+        CaveFillMode::Air => Color32::from_rgb(0x18, 0x1d, 0x27),
+        CaveFillMode::Light(lvl) => {
+            let glow = 0x20 + (*lvl as u16 * 12).min(180) as u8;
+            Color32::from_rgb(glow, (glow as u16 * 9 / 10) as u8, 0x28)
+        }
+        CaveFillMode::Custom(mat) => block_preview_colour(mat.primary_block()),
+    };
+    let flood_col = if cave.flood_with_lava {
+        Color32::from_rgb(0xef, 0x62, 0x1a)
+    } else {
+        Color32::from_rgb(0x26, 0x78, 0xd8)
+    };
+    let floor_accent = cave
+        .floor_material
+        .as_ref()
+        .map(|m| block_preview_colour(m.primary_block()))
+        .unwrap_or(Color32::from_rgb(0x34, 0xd3, 0x99));
+    let ceil_accent = cave
+        .ceiling_material
+        .as_ref()
+        .map(|m| block_preview_colour(m.primary_block()))
+        .unwrap_or(Color32::from_rgb(0xa7, 0x8b, 0xfa));
+    let wall_accent = cave
+        .wall_material
+        .as_ref()
+        .map(|m| block_preview_colour(m.primary_block()))
+        .unwrap_or(Color32::from_rgb(0xf5, 0x9e, 0x0b));
+
+    for i in 0..COLS {
+        let u = i as f32 / (COLS - 1) as f32;
+        // Valley lake on left (~Y=44), rolling hill in center (~Y=95), mountain peak on right (~Y=195).
+        let valley = 46.0 + 18.0 * (u * 3.1).sin().min(0.0);
+        let hill = 42.0 * (-((u - 0.50) / 0.22).powi(2)).exp();
+        let mountain = 148.0 * (-((u - 0.84) / 0.16).powi(2)).exp();
+        let terrain_y = (valley + hill + mountain + 18.0 * u).round() as i32;
+
+        let x0 = plot.left() + i as f32 * col_w;
+        let x1 = (x0 + col_w + 0.5).min(plot.right());
+
+        // Surface water lake where terrain dips below sea level.
+        if terrain_y < WATER_Y {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(x0, y_to_px(WATER_Y as f32)),
+                    pos2(x1, y_to_px(terrain_y as f32)),
+                ),
+                0.0,
+                sky_water,
+            );
+        }
+
+        // Deepslate (-64..0)
+        let deep_top = terrain_y.min(0);
+        if deep_top > -64 {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x0, y_to_px(deep_top as f32)), pos2(x1, plot.bottom())),
+                0.0,
+                deepslate_col,
+            );
+        }
+        // Stone (0..terrain-4)
+        let stone_top = (terrain_y - 4).max(0);
+        if stone_top > 0 {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x0, y_to_px(stone_top as f32)), pos2(x1, y_to_px(0.0))),
+                0.0,
+                stone_col,
+            );
+        }
+        // Dirt/subsurface band
+        let dirt_bot = (terrain_y - 4).max(-64);
+        if terrain_y > dirt_bot {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(x0, y_to_px(terrain_y as f32)),
+                    pos2(x1, y_to_px(dirt_bot as f32)),
+                ),
+                0.0,
+                dirt_col,
+            );
+        }
+        // Top grass or mountain snow cap
+        let cap_col = if terrain_y >= 150 {
+            snow_col
+        } else if terrain_y < WATER_Y {
+            Color32::from_rgb(0x9a, 0x8e, 0x6e)
+        } else {
+            grass_col
+        };
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(x0, y_to_px(terrain_y as f32 + 2.0)),
+                pos2(x1, y_to_px((terrain_y - 1) as f32)),
+            ),
+            0.0,
+            cap_col,
+        );
+
+        // Painted cave span evaluation via CaveLayer::eval_column.
+        if (MASK_START..=MASK_END).contains(&i) {
+            let edge_dist = (i - MASK_START).min(MASK_END - i) as f32;
+            if let Some((fy, cy)) = cave.eval_column(i as i32 * 2, 0, terrain_y, edge_dist, 42) {
+                let fy = fy.clamp(-64, 319);
+                let cy = cy.clamp(-64, 319);
+                let max_solid = if cave.remove_water_or_lava {
+                    terrain_y.max(WATER_Y)
+                } else {
+                    terrain_y
+                };
+                let carve_top = cy.min(max_solid);
+                if fy <= carve_top {
+                    // Unflooded interior
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(x0, y_to_px(carve_top as f32 + 1.0)),
+                            pos2(x1, y_to_px(fy as f32)),
+                        ),
+                        0.0,
+                        cave_interior_col,
+                    );
+
+                    // Cave flooding (water or lava)
+                    if cave.flood && cave.flood_level >= fy {
+                        let flood_top = cave.flood_level.min(carve_top);
+                        if flood_top >= fy {
+                            painter.rect_filled(
+                                Rect::from_min_max(
+                                    pos2(x0, y_to_px(flood_top as f32 + 1.0)),
+                                    pos2(x1, y_to_px(fy as f32)),
+                                ),
+                                0.0,
+                                flood_col,
+                            );
+                        }
+                    }
+
+                    // Floor & ceiling linings (wall accent near tapered edges)
+                    let is_bottom_wall =
+                        cave.wall_bottom_width > 0 && edge_dist < cave.wall_bottom_width as f32;
+                    let is_top_wall =
+                        cave.wall_top_width > 0 && edge_dist < cave.wall_top_width as f32;
+                    let floor_line = if is_bottom_wall && cave.wall_material.is_some() {
+                        wall_accent
+                    } else if cave.floor_material.is_some() || is_bottom_wall {
+                        if is_bottom_wall {
+                            wall_accent
+                        } else {
+                            floor_accent
+                        }
+                    } else {
+                        Color32::from_rgb(0x4c, 0x56, 0x6a)
+                    };
+                    let ceil_line = if is_top_wall && cave.wall_material.is_some() {
+                        wall_accent
+                    } else if cave.ceiling_material.is_some() || is_top_wall {
+                        if is_top_wall {
+                            wall_accent
+                        } else {
+                            ceil_accent
+                        }
+                    } else {
+                        Color32::from_rgb(0x4c, 0x56, 0x6a)
+                    };
+
+                    let fy_px = y_to_px(fy as f32);
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(x0, fy_px),
+                            pos2(x1, (fy_px + 2.0).min(plot.bottom())),
+                        ),
+                        0.0,
+                        floor_line,
+                    );
+                    if cy <= max_solid {
+                        let cy_px = y_to_px(carve_top as f32 + 1.0);
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                pos2(x0, (cy_px - 2.0).max(plot.top())),
+                                pos2(x1, cy_px),
+                            ),
+                            0.0,
+                            ceil_line,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Horizontal Y-axis reference ticks (-64..320)
+    for tick in [-64, 0, 62, 128, 192, 256, 320] {
+        let py = y_to_px(tick as f32);
+        let stroke = if tick == WATER_Y {
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 95),
+            )
+        } else if tick == 0 {
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(0xe5, 0xe7, 0xeb, 60),
+            )
+        } else {
+            Stroke::new(0.7_f32, Color32::from_white_alpha(24))
+        };
+        painter.line_segment([pos2(plot.left(), py), pos2(plot.right(), py)], stroke);
+        painter.text(
+            pos2(plot.left() - 4.0, py),
+            Align2::RIGHT_CENTER,
+            format!("{tick}"),
+            FontId::proportional(9.5),
+            if tick == WATER_Y {
+                Color32::from_rgb(0x7d, 0xd3, 0xfc)
+            } else {
+                theme::MUTED
+            },
+        );
+    }
+
+    // Painted mask indicator bar at the bottom of the plot.
+    let mask_x0 = plot.left() + MASK_START as f32 * col_w;
+    let mask_x1 = plot.left() + MASK_END as f32 * col_w;
+    painter.line_segment(
+        [
+            pos2(mask_x0, plot.bottom() - 2.0),
+            pos2(mask_x1, plot.bottom() - 2.0),
+        ],
+        Stroke::new(2.5_f32, widgets::colour(cave.colour)),
+    );
+    painter.rect_stroke(
+        plot,
+        Rounding::same(4.0),
+        Stroke::new(1.0_f32, theme::BORDER),
+    );
+}
+
+// --------------------------------------------------- underground ores layer --
+
+/// Custom Underground Ores layer editor with vanilla MC 1.21 ore preset import.
+#[derive(Debug, Clone)]
+pub struct OresLayerForm {
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub colour: [u8; 3],
+    pub pattern: OverlayPattern,
+    pub entries: Vec<OreEntry>,
+}
+
+impl Default for OresLayerForm {
+    fn default() -> Self {
+        let layer = OresLayer::new("", "Custom Ores");
+        OresLayerForm {
+            editing_id: None,
+            name: layer.name,
+            colour: layer.colour,
+            pattern: layer.pattern,
+            entries: layer.entries,
+        }
+    }
+}
+
+impl OresLayerForm {
+    pub fn from_existing(layer: &OresLayer) -> Self {
+        OresLayerForm {
+            editing_id: Some(layer.id.clone()),
+            name: layer.name.clone(),
+            colour: layer.colour,
+            pattern: layer.pattern,
+            entries: layer.entries.clone(),
+        }
+    }
+
+    /// Replaces the ore table with authentic Minecraft 1.21 Overworld ore rules.
+    pub fn import_vanilla_ores(&mut self) {
+        self.entries = OresLayer::vanilla_minecraft_ores();
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("Enter a name for this ores layer.".into());
+        }
+        if self.entries.iter().any(|e| e.block.trim().is_empty()) {
+            return Err("Every ore entry must have a block ID (e.g. minecraft:iron_ore).".into());
+        }
+        Ok(())
+    }
+
+    pub fn to_custom_layer(&self, id: String) -> Result<CustomLayer, String> {
+        self.validate()?;
+        let entries = self
+            .entries
+            .iter()
+            .map(|e| {
+                let min_y = e.min_y.min(e.max_y).clamp(-64, 320);
+                let max_y = e.min_y.max(e.max_y).clamp(-64, 320);
+                let deepslate_block = e
+                    .deepslate_block
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| BlockSpec::parse(s).to_string());
+                OreEntry {
+                    block: BlockSpec::parse(&e.block).to_string(),
+                    deepslate_block,
+                    colour: e.colour,
+                    intensity: e.intensity.clamp(0.0, 100.0),
+                    variation: e.variation.clamp(0.0, 50.0),
+                    vein_size: e.vein_size.clamp(1, 64),
+                    min_y,
+                    max_y,
+                    distribution: e.distribution,
+                }
+            })
+            .collect();
+        Ok(CustomLayer::Ores(OresLayer {
+            id,
+            name: self.name.trim().to_owned(),
+            colour: self.colour,
+            pattern: self.pattern,
+            entries,
+        }))
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> CrudOutcome {
+        let mut outcome = CrudOutcome::Open;
+        let title = if self.editing_id.is_some() {
+            "Edit Custom Ores Layer"
+        } else {
+            "New Custom Ores Layer"
+        };
+        let max_w = (ctx.screen_rect().width() - 32.0).clamp(680.0, 920.0);
+        let max_h = (ctx.screen_rect().height() - 280.0).clamp(220.0, 380.0);
+
+        modal(ctx, title, max_w, |ui| {
+            egui::Grid::new("ores_header")
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY));
+                    ui.end_row();
+                    ui.label("Colour");
+                    ui.horizontal(|ui| {
+                        ui.color_edit_button_srgb(&mut self.colour);
+                        ui.label(
+                            RichText::new(format!(
+                                "#{:02X}{:02X}{:02X}",
+                                self.colour[0], self.colour[1], self.colour[2]
+                            ))
+                            .small()
+                            .color(theme::MUTED),
+                        );
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(4.0);
+            show_overlay_pattern_editor(ui, &mut self.pattern, self.colour);
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("ORES ({})", self.entries.len()))
+                        .small()
+                        .strong()
+                        .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+                if icons::icon_button(ui, Icon::Ores, "Import Vanilla MC 1.21 Ores", false)
+                    .on_hover_text(
+                        "Replace table with authentic Minecraft 1.21 Overworld ore generation rules",
+                    )
+                    .clicked()
+                {
+                    self.import_vanilla_ores();
+                }
+                if ui.button("+ Add Ore").clicked() {
+                    self.entries.push(OreEntry {
+                        block: "minecraft:iron_ore".into(),
+                        deepslate_block: Some("minecraft:deepslate_iron_ore".into()),
+                        colour: [0xd8, 0xaf, 0x93],
+                        intensity: 5.0,
+                        variation: 15.0,
+                        vein_size: 8,
+                        min_y: -64,
+                        max_y: 64,
+                        distribution: OreDistribution::Uniform,
+                    });
+                }
+            });
+
+            ui.add_space(4.0);
+            let mut remove_idx: Option<usize> = None;
+
+            egui::ScrollArea::vertical()
+                .id_salt("ores_entries_scroll")
+                .max_height(max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.entries.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No ore entries yet. Click Import Vanilla MC 1.21 Ores or + Add Ore above.",
+                            )
+                            .small()
+                            .color(theme::MUTED),
+                        );
+                    }
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    for (idx, entry) in self.entries.iter_mut().enumerate() {
+                        ui.push_id(idx, |ui| {
+                            egui::Frame::none()
+                                .fill(theme::BG)
+                                .rounding(Rounding::same(7.0))
+                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.color_edit_button_srgb(&mut entry.colour);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut entry.block)
+                                                .hint_text("minecraft:diamond_ore")
+                                                .desired_width(210.0),
+                                        )
+                                        .on_hover_text("Primary ore block ID");
+
+                                        let mut deep_text =
+                                            entry.deepslate_block.clone().unwrap_or_default();
+                                        let deep_resp = ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut deep_text)
+                                                    .hint_text("deepslate variant (optional)")
+                                                    .desired_width(220.0),
+                                            )
+                                            .on_hover_text(
+                                                "Optional variant substituted when replacing deepslate",
+                                            );
+                                        if deep_resp.changed() {
+                                            entry.deepslate_block = if deep_text.trim().is_empty() {
+                                                None
+                                            } else {
+                                                Some(deep_text)
+                                            };
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if icons::square_icon_button(
+                                                    ui,
+                                                    Icon::Close,
+                                                    10.0,
+                                                    vec2(22.0, 22.0),
+                                                    5.0,
+                                                    false,
+                                                )
+                                                .on_hover_text("Remove ore entry")
+                                                .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(
+                                            RichText::new("Intensity").small().color(theme::MUTED),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut entry.intensity)
+                                                .range(0.0..=100.0)
+                                                .speed(0.25)
+                                                .max_decimals(1)
+                                                .suffix("%"),
+                                        );
+                                        ui.label(
+                                            RichText::new("Var").small().color(theme::MUTED),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut entry.variation)
+                                                .range(0.0..=50.0)
+                                                .speed(0.5)
+                                                .max_decimals(1)
+                                                .suffix("%"),
+                                        );
+                                        ui.label(
+                                            RichText::new("Vein").small().color(theme::MUTED),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut entry.vein_size)
+                                                .range(1..=64),
+                                        );
+                                        egui::ComboBox::from_id_salt(("ore_dist", idx))
+                                            .selected_text(match entry.distribution {
+                                                OreDistribution::Uniform => "Uniform",
+                                                OreDistribution::Triangle => "Triangle",
+                                            })
+                                            .width(88.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut entry.distribution,
+                                                    OreDistribution::Uniform,
+                                                    "Uniform",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut entry.distribution,
+                                                    OreDistribution::Triangle,
+                                                    "Triangle",
+                                                );
+                                            });
+                                        ui.label(RichText::new("Y").small().color(theme::MUTED));
+                                        ui.add(
+                                            egui::DragValue::new(&mut entry.min_y)
+                                                .range(-64..=320)
+                                                .prefix("min "),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut entry.max_y)
+                                                .range(-64..=320)
+                                                .prefix("max "),
+                                        );
+                                        if entry.min_y > entry.max_y {
+                                            entry.max_y = entry.min_y;
+                                        }
+                                    });
+                                });
+                        });
+                    }
+                });
+
+            if let Some(idx) = remove_idx {
+                self.entries.remove(idx);
+            }
+
+            let err = self.validate().err();
+            outcome = show_crud_footer(ui, err.as_deref(), self.editing_id.is_some());
+        });
+        if outcome == CrudOutcome::Open
+            && !ctx.memory(|m| m.any_popup_open())
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            outcome = CrudOutcome::Cancel;
+        }
+        outcome
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2325,5 +4332,153 @@ mod tests {
             }
             _ => panic!("expected plants layer"),
         }
+    }
+
+    #[test]
+    fn cave_layer_form_conversion_and_reset() {
+        let mut form = CaveLayerForm::default();
+        assert!(form.validate().is_ok());
+
+        form.name = "Lava Grotto".into();
+        form.ceiling_mode = CeilingMode::FixedDepth;
+        form.ceiling_level = 12;
+        form.ceiling_has_material = true;
+        form.ceiling_material = MixedMaterial::simple("basalt");
+        form.floor_mode = FloorMode::OppositeOfTerrain;
+        form.floor_level = 40;
+        form.wall_bottom_width = 6;
+        form.wall_top_width = 3;
+        form.flood = true;
+        form.flood_level = 24;
+        form.flood_with_lava = true;
+        form.fill_kind = CaveFillKind::Light;
+        form.fill_light = 12;
+
+        let layer = form.to_custom_layer("lava_grotto".into()).unwrap();
+        let CustomLayer::Cave(cave) = layer else {
+            panic!("expected Cave custom layer");
+        };
+        assert_eq!(cave.name, "Lava Grotto");
+        assert_eq!(cave.ceiling_mode, CeilingMode::FixedDepth);
+        assert_eq!(
+            cave.ceiling_material.as_ref().unwrap().primary_block(),
+            "minecraft:basalt"
+        );
+        assert_eq!(cave.floor_mode, FloorMode::OppositeOfTerrain);
+        assert_eq!(cave.wall_bottom_width, 6);
+        assert_eq!(cave.wall_top_width, 3);
+        assert!(cave.flood && cave.flood_with_lava && cave.flood_level == 24);
+        assert_eq!(cave.fill, CaveFillMode::Light(12));
+
+        // Round-trip via from_existing preserves settings.
+        let mut edited = CaveLayerForm::from_existing(&cave);
+        assert_eq!(edited.editing_id.as_deref(), Some("lava_grotto"));
+        assert_eq!(edited.fill_kind, CaveFillKind::Light);
+        assert_eq!(edited.fill_light, 12);
+
+        // Reset returns geometry/options to CaveLayer::new defaults while preserving id/name.
+        edited.reset();
+        let defaults = CaveLayer::new("lava_grotto", "Lava Grotto");
+        assert_eq!(edited.editing_id.as_deref(), Some("lava_grotto"));
+        assert_eq!(edited.name, "Lava Grotto");
+        assert_eq!(edited.ceiling_mode, defaults.ceiling_mode);
+        assert_eq!(edited.floor_mode, defaults.floor_mode);
+        assert!(!edited.flood);
+        assert_eq!(edited.fill_kind, CaveFillKind::CaveAir);
+    }
+
+    #[test]
+    fn ores_layer_form_vanilla_import_and_conversion() {
+        let mut form = OresLayerForm::default();
+        assert_eq!(
+            form.entries.len(),
+            OresLayer::vanilla_minecraft_ores().len()
+        );
+
+        form.entries.clear();
+        assert!(form.entries.is_empty());
+
+        form.import_vanilla_ores();
+        assert_eq!(form.entries.len(), 16);
+        assert!(form
+            .entries
+            .iter()
+            .any(|e| e.block == "minecraft:diamond_ore"
+                && e.deepslate_block.as_deref() == Some("minecraft:deepslate_diamond_ore")));
+
+        // Blank block ID fails validation.
+        form.entries[0].block = "   ".into();
+        assert!(form.validate().is_err());
+
+        // Normalizes block IDs and swaps inverted Y bounds.
+        form.entries[0].block = "coal_ore".into();
+        form.entries[0].min_y = 200;
+        form.entries[0].max_y = 100;
+        let CustomLayer::Ores(ores) = form.to_custom_layer("my_ores".into()).unwrap() else {
+            panic!("expected Ores custom layer");
+        };
+        assert_eq!(ores.entries[0].block, "minecraft:coal_ore");
+        assert_eq!(ores.entries[0].min_y, 100);
+        assert_eq!(ores.entries[0].max_y, 200);
+    }
+
+    #[test]
+    fn object_attributes_form_round_trip_and_auto_offset() {
+        use groundwork_core::ObjectBlock;
+
+        let obj = CustomObject {
+            name: "Oak".into(),
+            dimensions: [5, 6, 5],
+            offset: [0, 0, 0],
+            blocks: vec![
+                ObjectBlock {
+                    dx: 0,
+                    dy: 2,
+                    dz: 0,
+                    block: "minecraft:oak_log".into(),
+                },
+                ObjectBlock {
+                    dx: 4,
+                    dy: 7,
+                    dz: 4,
+                    block: "minecraft:oak_leaves".into(),
+                },
+            ],
+            ..CustomObject::default()
+        };
+        let parent = CustomObjectLayerForm {
+            objects: vec![obj],
+            ..Default::default()
+        };
+
+        let mut attrs = ObjectAttributesForm::open(parent, 0).expect("valid index");
+        attrs.object.auto_offset();
+        assert_eq!(attrs.object.offset, [-2, -2, -2]);
+        attrs.object.placement = ObjectPlacement::FixedHeight;
+        attrs.object.height_offset = 90;
+        attrs.random_y_enabled = true;
+        attrs.random_y_value = 5;
+        attrs.object.leaf_decay = LeafDecayMode::Decay;
+        attrs.object.waterlogging = WaterlogMode::AsExported;
+        attrs.object.collide_mode = CollideMode::AllBlocks;
+        attrs.object.replace_underground = ReplaceUnderground::IfSolid;
+        attrs.replace_with_air_enabled = true;
+        attrs.replace_with_air_block = "sponge".into();
+
+        let updated_parent = attrs.commit();
+        let saved = &updated_parent.objects[0];
+        assert_eq!(saved.offset, [-2, -2, -2]);
+        assert_eq!(saved.placement, ObjectPlacement::FixedHeight);
+        assert_eq!(saved.height_offset, 90);
+        assert_eq!(saved.random_y_variation, 5);
+        assert_eq!(saved.leaf_decay, LeafDecayMode::Decay);
+        assert_eq!(saved.waterlogging, WaterlogMode::AsExported);
+        assert_eq!(saved.collide_mode, CollideMode::AllBlocks);
+        assert_eq!(saved.replace_underground, ReplaceUnderground::IfSolid);
+        assert_eq!(saved.replace_with_air.as_deref(), Some("minecraft:sponge"));
+
+        // ExportForm defaults free_memory to false.
+        let export_form = ExportForm::new("MyWorld");
+        assert!(!export_form.free_memory);
     }
 }

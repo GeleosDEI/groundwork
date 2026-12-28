@@ -22,6 +22,7 @@ pub enum Icon {
     Erode,
     Terrain,
     Layer,
+    CustomLayer,
     Water,
     Spawn,
     // Top bar & actions
@@ -177,6 +178,23 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 vec![p(0.14, 0.69), p(0.50, 0.89), p(0.86, 0.69)],
                 thin,
             ));
+        }
+
+        Icon::CustomLayer => {
+            // Stacked custom layer diamond shifted slightly down-left with a crisp '+' badge top-right.
+            let top = vec![p(0.42, 0.24), p(0.76, 0.44), p(0.42, 0.64), p(0.08, 0.44)];
+            painter.add(Shape::convex_polygon(top, color.gamma_multiply(0.30), thin));
+            painter.add(Shape::line(
+                vec![p(0.10, 0.62), p(0.42, 0.80), p(0.74, 0.62)],
+                thin,
+            ));
+            painter.add(Shape::line(
+                vec![p(0.10, 0.75), p(0.42, 0.93), p(0.74, 0.75)],
+                thin,
+            ));
+            // Top-right '+' custom indicator.
+            painter.line_segment([p(0.78, 0.10), p(0.78, 0.34)], stroke);
+            painter.line_segment([p(0.66, 0.22), p(0.90, 0.22)], stroke);
         }
 
         Icon::Water => {
@@ -878,6 +896,120 @@ pub fn icon_selectable(
             label,
             font,
             fg,
+        );
+    }
+    if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Full-width selectable row with a vector icon and clipped text label, suitable
+/// for narrow sidebar lists.
+pub fn icon_selectable_row(
+    ui: &mut Ui,
+    selected: bool,
+    icon: Icon,
+    icon_color: Option<Color32>,
+    label: &str,
+) -> Response {
+    let width = ui.available_width().max(80.0);
+    let height = 26.0;
+    let icon_size = 14.0;
+    let gap = 7.0;
+    let pad_x = 8.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        if selected {
+            ui.painter().rect(
+                rect,
+                Rounding::same(7.0),
+                theme::ACCENT_DIM,
+                Stroke::new(1.0_f32, theme::ACCENT),
+            );
+        } else if response.hovered() && enabled {
+            ui.painter()
+                .rect_filled(rect, Rounding::same(7.0), theme::SURFACE_HOVER);
+        }
+        let fg = if !enabled {
+            theme::MUTED.gamma_multiply(0.55)
+        } else if selected || response.hovered() {
+            Color32::WHITE
+        } else {
+            theme::TEXT
+        };
+        let ic = match icon_color {
+            Some(c) if enabled => c,
+            Some(c) => c.gamma_multiply(0.45),
+            None if selected && enabled => theme::ACCENT,
+            None => fg,
+        };
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.left() + pad_x + icon_size * 0.5, rect.center().y),
+            Vec2::splat(icon_size),
+        );
+        paint(ui.painter(), icon_rect, icon, ic);
+        let text_rect = Rect::from_min_max(
+            pos2(icon_rect.right() + gap, rect.top()),
+            pos2(
+                (rect.right() - 6.0).max(icon_rect.right() + gap),
+                rect.bottom(),
+            ),
+        );
+        ui.painter().with_clip_rect(text_rect).text(
+            pos2(text_rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            fg,
+        );
+    }
+    if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Compact tool button with vector icon above a short label for the left sidebar grid.
+pub fn tool_grid_button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    size: Vec2,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let (fill, stroke, fg) = button_colors(ui, &response, selected, enabled);
+        ui.painter().rect(rect, Rounding::same(8.0), fill, stroke);
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.center().x, rect.top() + rect.height() * 0.36),
+            Vec2::splat(17.0),
+        );
+        paint(
+            ui.painter(),
+            icon_rect,
+            icon,
+            if selected && enabled {
+                theme::ACCENT
+            } else {
+                fg
+            },
+        );
+        ui.painter().with_clip_rect(rect.shrink(2.0)).text(
+            pos2(rect.center().x, rect.bottom() - 9.5),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(10.5),
+            if selected && enabled {
+                Color32::WHITE
+            } else {
+                fg
+            },
         );
     }
     if ui.is_enabled() {
