@@ -93,11 +93,15 @@ pub fn terrain_colour_custom(terrain: Terrain, custom_terrains: &[CustomTerrain]
     terrain_colour(terrain)
 }
 
-/// Optional world-level custom terrain and custom layer definitions supplied to renderers.
+/// Optional world-level custom terrain, custom layer, and display overrides
+/// supplied to renderers.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderCustom<'a> {
     pub terrains: &'a [CustomTerrain],
     pub layers: &'a [CustomLayer],
+    /// When true, renders submerged columns as dry ground (suppressing water/lava
+    /// tinting, depth darkening, and ice-over-water) so the seabed stays visible.
+    pub hide_water: bool,
 }
 
 /// Precomputed per-layer lookup entry avoiding per-pixel string allocations.
@@ -241,6 +245,7 @@ pub fn render_view_custom(
                 overlay,
                 custom.terrains,
                 &active_custom,
+                custom.hide_water,
             ) {
                 let i = ((py * iw + px) * 4) as usize;
                 pixels[i..i + 3].copy_from_slice(&rgb);
@@ -366,6 +371,7 @@ pub fn render_tile_view_custom(
                 tile_overlay,
                 custom.terrains,
                 &active_custom,
+                custom.hide_water,
             )
             .unwrap_or([0, 0, 0]);
             out[i..i + 3].copy_from_slice(&rgb);
@@ -483,6 +489,7 @@ fn column_colour(
     overlay: LayerOverlay,
     custom_terrains: &[CustomTerrain],
     active_custom_layers: &[ActiveCustomLayer],
+    hide_water: bool,
 ) -> Option<[u8; 3]> {
     let height = dim.height_at(x, y)?;
     if dim.layer_value_at(layers::VOID, x, y) == Some(1) {
@@ -495,6 +502,8 @@ fn column_colour(
 
     let mut rgb = match view {
         View::Biomes => {
+            // Biome view never applies water tinting/darkening, keeping biome
+            // colours crisp in both normal and dry (`hide_water`) modes.
             crate::biomes::colour(column_biome(dim, x, y)?).map(|c| f32::from(c) * shade)
         }
         View::Terrain => {
@@ -506,21 +515,25 @@ fn column_colour(
                 .map(|c| f32::from(c) * shade);
 
             if water > int_height {
-                let lava = dim.layer_value_at(layers::FLOOD_WITH_LAVA, x, y) == Some(1);
-                let fluid: [f32; 3] = if lava {
-                    [217.0, 106.0, 20.0]
-                } else {
-                    [48.0, 92.0, 200.0]
-                };
-                let depth = (water - int_height) as f32;
-                let alpha = if lava {
-                    1.0
-                } else {
-                    (0.55 + depth * 0.03).min(0.92)
-                };
-                rgb = [0, 1, 2].map(|i| rgb[i] * (1.0 - alpha) + fluid[i] * alpha);
-                if frost && !lava {
-                    rgb = rgb.map(|c| c * 0.3 + 200.0 * 0.7);
+                // Dry mode skips fluid tinting, depth darkening, and frost-ice-over-water
+                // so underwater terrain and hill-shaded seabed contours stay visible.
+                if !hide_water {
+                    let lava = dim.layer_value_at(layers::FLOOD_WITH_LAVA, x, y) == Some(1);
+                    let fluid: [f32; 3] = if lava {
+                        [217.0, 106.0, 20.0]
+                    } else {
+                        [48.0, 92.0, 200.0]
+                    };
+                    let depth = (water - int_height) as f32;
+                    let alpha = if lava {
+                        1.0
+                    } else {
+                        (0.55 + depth * 0.03).min(0.92)
+                    };
+                    rgb = [0, 1, 2].map(|i| rgb[i] * (1.0 - alpha) + fluid[i] * alpha);
+                    if frost && !lava {
+                        rgb = rgb.map(|c| c * 0.3 + 200.0 * 0.7);
+                    }
                 }
             } else {
                 // Forests darken towards their foliage colour with density.
@@ -1201,6 +1214,7 @@ mod tests {
         let rc = RenderCustom {
             terrains: &terrains,
             layers: &custom_layers,
+            ..Default::default()
         };
 
         let len = (TILE_SIZE * TILE_SIZE * 4) as usize;
@@ -1246,5 +1260,125 @@ mod tests {
             render_view_custom(&dim, 1, 128, View::Terrain, LayerOverlay::All, rc).unwrap();
         assert_eq!(scale, 1);
         assert_eq!(img.pixels, with_custom);
+    }
+
+    #[test]
+    fn hide_water_renders_submerged_terrain_identically_to_dry_ground() {
+        // Build a gently sloped seabed so hill-shading is exercised as well.
+        let make_dim = |water_level: i32| {
+            let mut dim = Dimension::new(DimensionKind::Overworld, -64, 320, 42);
+            let tile = dim.ensure_tile(0, 0);
+            for y in 0..TILE_SIZE {
+                for x in 0..TILE_SIZE {
+                    let h = 48.0 + (x as f32 * 0.1) + (y as f32 * 0.05);
+                    tile.set_height(x, y, h);
+                    tile.set_terrain(x, y, Terrain::Sand);
+                    tile.set_water_level(x, y, water_level);
+                }
+            }
+            dim
+        };
+
+        let mut dry_dim = make_dim(0);
+        let mut wet_dim = make_dim(62);
+        // Mark a lava-flooded patch (x in 32..48) and a frozen-water patch (x in 64..80),
+        // both submerged below water_level = 62.
+        for y in 0..16 {
+            for x in 32..48 {
+                wet_dim.set_layer_value_at(layers::FLOOD_WITH_LAVA, x, y, 1);
+            }
+            for x in 64..80 {
+                wet_dim.set_layer_value_at(layers::FROST, x, y, 1);
+            }
+        }
+        // Mark Void and Resources overlay patches on both dimensions to confirm
+        // hide_water preserves Void and painted overlays.
+        for y in 32..48 {
+            for x in 0..16 {
+                dry_dim.set_layer_value_at(layers::VOID, x, y, 1);
+                wet_dim.set_layer_value_at(layers::VOID, x, y, 1);
+                dry_dim.set_layer_value_at(layers::RESOURCES, x + 32, y, 12);
+                wet_dim.set_layer_value_at(layers::RESOURCES, x + 32, y, 12);
+            }
+        }
+
+        let len = (TILE_SIZE * TILE_SIZE * 4) as usize;
+        let (mut dry_buf, mut wet_normal, mut wet_dry) =
+            (vec![0u8; len], vec![0u8; len], vec![0u8; len]);
+
+        let rc_normal = RenderCustom::default();
+        assert!(!rc_normal.hide_water);
+        let rc_dry = RenderCustom {
+            hide_water: true,
+            ..Default::default()
+        };
+
+        assert!(render_tile_view_custom(
+            &dry_dim,
+            0,
+            0,
+            1,
+            View::Terrain,
+            LayerOverlay::All,
+            rc_normal,
+            &mut dry_buf,
+        ));
+        assert!(render_tile_view_custom(
+            &wet_dim,
+            0,
+            0,
+            1,
+            View::Terrain,
+            LayerOverlay::All,
+            rc_normal,
+            &mut wet_normal,
+        ));
+        assert!(render_tile_view_custom(
+            &wet_dim,
+            0,
+            0,
+            1,
+            View::Terrain,
+            LayerOverlay::All,
+            rc_dry,
+            &mut wet_dry,
+        ));
+
+        // Normal mode tints water blue, lava orange, and frozen water icy.
+        let dry_px = pixel_rgb(&dry_buf, TILE_SIZE, 8, 8);
+        let water_px = pixel_rgb(&wet_normal, TILE_SIZE, 8, 8);
+        assert!(
+            water_px[2] > dry_px[2] + 30 && water_px[0] < dry_px[0] - 40,
+            "expected blue water tint: dry={dry_px:?}, water={water_px:?}"
+        );
+        let lava_px = pixel_rgb(&wet_normal, TILE_SIZE, 40, 8);
+        assert_eq!(lava_px, [217, 106, 20]);
+        let ice_px = pixel_rgb(&wet_normal, TILE_SIZE, 72, 8);
+        assert_ne!(ice_px, pixel_rgb(&dry_buf, TILE_SIZE, 72, 8));
+
+        // Dry mode renders every submerged column (water, lava, frozen water,
+        // sloped seabed, Void, and Resources overlay) identically to the dry dimension.
+        assert_eq!(wet_dry, dry_buf);
+        assert_eq!(pixel_rgb(&wet_dry, TILE_SIZE, 8, 40), [0, 0, 0]);
+
+        // render_view_custom respects hide_water identically to render_tile_view_custom.
+        let (img_dry, scale) =
+            render_view_custom(&wet_dim, 1, 128, View::Terrain, LayerOverlay::All, rc_dry).unwrap();
+        assert_eq!(scale, 1);
+        assert_eq!(img_dry.pixels, dry_buf);
+
+        // View::Biomes remains crisp without water darkening/tinting when hide_water is true.
+        let (biomes_normal, _) = render_view_custom(
+            &wet_dim,
+            4,
+            128,
+            View::Biomes,
+            LayerOverlay::None,
+            rc_normal,
+        )
+        .unwrap();
+        let (biomes_dry, _) =
+            render_view_custom(&wet_dim, 4, 128, View::Biomes, LayerOverlay::None, rc_dry).unwrap();
+        assert_eq!(biomes_normal.pixels, biomes_dry.pixels);
     }
 }
