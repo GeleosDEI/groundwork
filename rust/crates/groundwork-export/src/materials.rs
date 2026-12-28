@@ -28,6 +28,26 @@ pub enum Plant {
     Kelp(i32),
 }
 
+/// Graduated snow layer block states emitted when `World::smooth_snow` is enabled.
+const SMOOTH_SNOW_LAYERS: [&str; 8] = [
+    "minecraft:snow[layers=1]",
+    "minecraft:snow[layers=2]",
+    "minecraft:snow[layers=3]",
+    "minecraft:snow[layers=4]",
+    "minecraft:snow[layers=5]",
+    "minecraft:snow[layers=6]",
+    "minecraft:snow[layers=7]",
+    "minecraft:snow[layers=8]",
+];
+
+/// Computes the smooth snow block state (`minecraft:snow[layers=1..=8]`) from a
+/// column's sub-block floating-point height.
+pub fn smooth_snow_block(height: f32) -> &'static str {
+    let frac = height - height.floor();
+    let layers = ((frac * 8.0).floor() as i32 + 1).clamp(1, 8) as usize;
+    SMOOTH_SNOW_LAYERS[layers - 1]
+}
+
 const FLOWERS: [Plant; 16] = [
     Plant::Single("minecraft:dandelion"),
     Plant::Single("minecraft:poppy"),

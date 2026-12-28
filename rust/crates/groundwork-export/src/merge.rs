@@ -521,16 +521,14 @@ fn merge_chunk_nbt(
     );
 
     // Step 4: Re-encode sections while preserving all other root NBT fields.
-    let new_biome_tag = opts
-        .merge_biomes
-        .then(|| chunk::biome_container(&built.column_biomes));
     let mut sections = Vec::new();
     for sy in min_y.div_euclid(16)..=(max_y - 1).div_euclid(16) {
         let start = ((sy * 16 - min_y) * 256) as usize;
         let indices = &merged.data()[start..start + 4096];
-        let biomes_tag = match &new_biome_tag {
-            Some(tag) => tag.clone(),
-            None => existing.section_biome_container(sy),
+        let biomes_tag = if opts.merge_biomes {
+            built.biomes.section_container(sy)
+        } else {
+            existing.section_biome_container(sy)
         };
         sections.push(compound! {
             "Y" => sy as i8,

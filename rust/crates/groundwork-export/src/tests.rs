@@ -2,9 +2,11 @@ use super::*;
 use groundwork_core::generate::{generate, GenerateOptions};
 use groundwork_core::layers::{DataSize, OverlayPattern};
 use groundwork_core::{
-    biomes, layers, ops, CustomLayer, CustomObject, CustomObjectLayer, CustomTerrain, EdgeShape,
-    GroundCoverLayer, MaterialMode, MaterialRow, MixedMaterial, ObjectBlock, PlantEntry,
-    PlantSpecies, PlantsLayer, Terrain,
+    biomes, layers, ops, CaveFillMode, CaveLayer, CeilingMode, CollideMode, CustomLayer,
+    CustomObject, CustomObjectLayer, CustomTerrain, EdgeShape, FloorMode, GroundCoverLayer,
+    LeafDecayMode, MaterialMode, MaterialRow, MixedMaterial, ObjectBlock, ObjectPlacement,
+    OreDistribution, OreEntry, OresLayer, PlantEntry, PlantSpecies, PlantsLayer,
+    ReplaceUnderground, Terrain, WaterlogMode,
 };
 use groundwork_nbt::Tag;
 use std::collections::BTreeMap;
@@ -909,6 +911,7 @@ fn custom_objects_cross_chunk_rotation_and_extend_foundation() {
         place_on_land: true,
         place_on_water: false,
         extend_foundation: true,
+        ..CustomObject::default()
     };
 
     let bridge_layer = CustomLayer::Objects(CustomObjectLayer {
@@ -939,6 +942,7 @@ fn custom_objects_cross_chunk_rotation_and_extend_foundation() {
         place_on_land: true,
         place_on_water: false,
         extend_foundation: false,
+        ..CustomObject::default()
     };
     let rot_layer = CustomLayer::Objects(CustomObjectLayer {
         id: "rotated".into(),
@@ -1712,5 +1716,809 @@ fn merge_replace_chunks_and_clear_above_ground_options() {
     ));
 
     std::fs::remove_dir_all(&empty_dir).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn smooth_snow_emits_graduated_layers_or_flat_snow() {
+    let make_dim = || {
+        let mut dim = generate(&GenerateOptions {
+            width_tiles: 1,
+            length_tiles: 1,
+            hilliness: 0.0,
+            base_height: 70.0,
+            water_level: -64,
+            terrain: Terrain::BareGrass,
+            seed: 31,
+            ..Default::default()
+        })
+        .unwrap();
+        dim.resources_level = 0;
+
+        // Dry frosted columns at z = 2 with varying sub-block fractional heights.
+        let heights = [70.0_f32, 70.25, 70.5, 70.875];
+        for (i, &h) in heights.iter().enumerate() {
+            let x = 2 + i as i32;
+            dim.set_height_at(x, 2, h);
+            dim.set_layer_value_at(layers::FROST, x, 2, 1);
+        }
+        // Snowy Terrain::Snow columns at z = 4 (without FROST layer) with fractional heights.
+        for (i, &h) in heights.iter().enumerate() {
+            let x = 2 + i as i32;
+            dim.set_height_at(x, 4, h);
+            dim.set_terrain_at(x, 4, Terrain::Snow);
+        }
+        dim
+    };
+
+    // 1. smooth_snow = false preserves flat `minecraft:snow` with no `layers` property.
+    let mut flat_world = World::new("FlatSnow", 31, make_dim());
+    flat_world.smooth_snow = false;
+    let flat_dir = temp_dir("smooth-snow-off");
+    export(&flat_world, &flat_dir, &ExportOptions::default()).unwrap();
+    {
+        let mut region =
+            groundwork_anvil::RegionFile::open_read_only(flat_dir.join("region").join("r.0.0.mca"))
+                .unwrap();
+        let chunk = region.read_chunk(0, 0).unwrap().unwrap();
+        // 70.0 -> int_height 70, snow at 71; 70.875 -> int_height 71, snow at 72.
+        for (x, sy) in [(2, 71), (3, 71), (4, 72), (5, 72)] {
+            for z in [2, 4] {
+                let (name, props) = block_state_at(&chunk, x, sy, z);
+                assert_eq!(name, "minecraft:snow", "at ({x}, {sy}, {z})");
+                assert!(props.is_empty(), "expected flat snow, got {props:?}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&flat_dir).ok();
+
+    // 2. smooth_snow = true emits `minecraft:snow[layers=1..=8]` for both FROST and Terrain::Snow.
+    let mut smooth_world = World::new("SmoothSnow", 31, make_dim());
+    smooth_world.smooth_snow = true;
+    let smooth_dir = temp_dir("smooth-snow-on");
+    export(&smooth_world, &smooth_dir, &ExportOptions::default()).unwrap();
+    {
+        let mut region = groundwork_anvil::RegionFile::open_read_only(
+            smooth_dir.join("region").join("r.0.0.mca"),
+        )
+        .unwrap();
+        let chunk = region.read_chunk(0, 0).unwrap().unwrap();
+        // frac 0.0 -> layers=1, 0.25 -> layers=3, 0.5 -> layers=5, 0.875 -> layers=8.
+        let expected = [(2, 71, "1"), (3, 71, "3"), (4, 72, "5"), (5, 72, "8")];
+        for (x, sy, layers_str) in expected {
+            for z in [2, 4] {
+                let (name, props) = block_state_at(&chunk, x, sy, z);
+                assert_eq!(name, "minecraft:snow", "at ({x}, {sy}, {z})");
+                assert_eq!(
+                    props.get("layers").map(String::as_str),
+                    Some(layers_str),
+                    "smooth snow layers mismatch at ({x}, {sy}, {z})"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(&smooth_dir).ok();
+}
+
+#[test]
+fn cave_layer_carving_materials_flooding_and_3d_biome() {
+    let mut dim = generate(&GenerateOptions {
+        width_tiles: 1,
+        length_tiles: 1,
+        hilliness: 0.0,
+        base_height: 80.0,
+        water_level: -64,
+        terrain: Terrain::BareGrass,
+        seed: 73,
+        ..Default::default()
+    })
+    .unwrap();
+    dim.resources_level = 0;
+
+    // Cave 1 in chunk (0, 0) crossing border into (1, 0): sheer walls (width 0),
+    // floor=20..ceiling=32, flooded with water up to y=24, floor/ceiling/wall materials,
+    // light fill above water, and 3D lush_caves biome!
+    let lush_caves = biomes::find("lush_caves").unwrap();
+    let mut cave1 = CaveLayer::new("grotto", "Lush Grotto");
+    cave1.floor_mode = FloorMode::FixedLevel;
+    cave1.floor_level = 20;
+    cave1.ceiling_mode = CeilingMode::FixedLevel;
+    cave1.ceiling_level = 32;
+    cave1.wall_bottom_width = 0;
+    cave1.wall_top_width = 0;
+    cave1.floor_material = Some(MixedMaterial::simple("minecraft:moss_block"));
+    cave1.ceiling_material = Some(MixedMaterial::simple("minecraft:dripstone_block"));
+    cave1.wall_material = Some(MixedMaterial::simple("minecraft:amethyst_block"));
+    cave1.flood = true;
+    cave1.flood_level = 24;
+    cave1.flood_with_lava = false;
+    cave1.fill = CaveFillMode::Light(12);
+    cave1.biome = lush_caves;
+
+    let cave1_layer = CustomLayer::Cave(cave1);
+    let cave1_key = cave1_layer.layer_key();
+    for z in 4..=11 {
+        for x in 8..=15 {
+            dim.set_custom_layer_value_at(&cave1_key, DataSize::Bit, 0, x, z, 1);
+        }
+    }
+
+    // Cave 2 in chunk (2, 0): lava-flooded cavern near bedrock with CaveAir fill.
+    let mut cave2 = CaveLayer::new("magma_pit", "Magma Pit");
+    cave2.floor_mode = FloorMode::FixedLevel;
+    cave2.floor_level = -64; // must clamp to -63 so y=-64 bedrock stays intact
+    cave2.ceiling_mode = CeilingMode::FixedLevel;
+    cave2.ceiling_level = -56;
+    cave2.wall_bottom_width = 0;
+    cave2.wall_top_width = 0;
+    cave2.flood = true;
+    cave2.flood_level = -60;
+    cave2.flood_with_lava = true;
+    cave2.fill = CaveFillMode::CaveAir;
+
+    let cave2_layer = CustomLayer::Cave(cave2);
+    let cave2_key = cave2_layer.layer_key();
+    for z in 4..=8 {
+        for x in 36..=40 {
+            dim.set_custom_layer_value_at(&cave2_key, DataSize::Bit, 0, x, z, 1);
+        }
+    }
+
+    // Cave 3 in chunk (3, 0): lake on surface (terrain=60, water=68) breached by cave
+    // with remove_water_or_lava = true.
+    for z in 4..=8 {
+        for x in 52..=56 {
+            dim.set_height_at(x, z, 60.0);
+            dim.set_water_level_at(x, z, 68);
+        }
+    }
+    let mut cave3 = CaveLayer::new("drained", "Drained Breach");
+    cave3.floor_mode = FloorMode::FixedLevel;
+    cave3.floor_level = 50;
+    cave3.ceiling_mode = CeilingMode::FixedLevel;
+    cave3.ceiling_level = 64;
+    cave3.wall_bottom_width = 0;
+    cave3.wall_top_width = 0;
+    cave3.remove_water_or_lava = true;
+    cave3.fill = CaveFillMode::Air;
+    let cave3_layer = CustomLayer::Cave(cave3);
+    let cave3_key = cave3_layer.layer_key();
+    for z in 5..=7 {
+        for x in 53..=55 {
+            dim.set_custom_layer_value_at(&cave3_key, DataSize::Bit, 0, x, z, 1);
+        }
+    }
+
+    let mut world = World::new("CaveTest", 73, dim);
+    world.add_custom_layer(cave1_layer);
+    world.add_custom_layer(cave2_layer);
+    world.add_custom_layer(cave3_layer);
+
+    let dir = temp_dir("cave-layer");
+    export(&world, &dir, &ExportOptions::default()).unwrap();
+
+    let mut region =
+        groundwork_anvil::RegionFile::open_read_only(dir.join("region").join("r.0.0.mca")).unwrap();
+
+    // Verify Cave 1 in chunk (0, 0).
+    let chunk0 = region.read_chunk(0, 0).unwrap().unwrap();
+    // Floor coating at y = 19, water flooding 20..=24, light[level=12] 25..=32, ceiling coating 33.
+    assert_eq!(block_at(&chunk0, 10, 19, 6), "minecraft:moss_block");
+    assert_eq!(block_at(&chunk0, 10, 20, 6), "minecraft:water");
+    assert_eq!(block_at(&chunk0, 10, 24, 6), "minecraft:water");
+    let (light_name, light_props) = block_state_at(&chunk0, 10, 28, 6);
+    assert_eq!(light_name, "minecraft:light");
+    assert_eq!(light_props.get("level").map(String::as_str), Some("12"));
+    assert_eq!(block_at(&chunk0, 10, 33, 6), "minecraft:dripstone_block");
+    // Uncarved wall immediately west of cave at x = 7 is coated with amethyst_block.
+    assert_eq!(block_at(&chunk0, 7, 26, 6), "minecraft:amethyst_block");
+    // Uncarved wall across the east chunk border in chunk (1, 0) at lx = 0 is ALSO coated!
+    let chunk1 = region.read_chunk(1, 0).unwrap().unwrap();
+    assert_eq!(block_at(&chunk1, 0, 26, 6), "minecraft:amethyst_block");
+
+    // 3D Cave Biome: inside cave (y = 26) is lush_caves; surface above (y = 80) stays plains!
+    let decoded0 = crate::decode::DecodedChunk::decode(&chunk0);
+    assert_eq!(decoded0.biome_at(10, 26, 6), "minecraft:lush_caves");
+    assert_eq!(decoded0.biome_at(10, 80, 6), "minecraft:plains");
+    assert_eq!(decoded0.biome_at(2, 26, 2), "minecraft:plains");
+
+    // Verify Cave 2: bedrock protected, lava at -63..-60, cave_air at -59..-56.
+    let chunk2 = region.read_chunk(2, 0).unwrap().unwrap();
+    assert_eq!(block_at(&chunk2, 6, -64, 6), "minecraft:bedrock");
+    assert_eq!(block_at(&chunk2, 6, -63, 6), "minecraft:lava");
+    assert_eq!(block_at(&chunk2, 6, -60, 6), "minecraft:lava");
+    assert_eq!(block_at(&chunk2, 6, -58, 6), "minecraft:cave_air");
+
+    // Verify Cave 3: water above the breached cave column is drained to air.
+    let chunk3 = region.read_chunk(3, 0).unwrap().unwrap();
+    assert_eq!(block_at(&chunk3, 6, 55, 6), "minecraft:air");
+    assert_eq!(block_at(&chunk3, 6, 64, 6), "minecraft:air");
+    assert_eq!(block_at(&chunk3, 6, 68, 6), "minecraft:air");
+    // Unbreached lake column at lx = 4 (world x = 52) still has water.
+    assert_eq!(block_at(&chunk3, 4, 68, 6), "minecraft:water");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn ores_layer_vanilla_preset_triangle_distribution_and_deepslate_substitution() {
+    let mut dim = generate(&GenerateOptions {
+        width_tiles: 1,
+        length_tiles: 1,
+        hilliness: 0.0,
+        base_height: 110.0,
+        water_level: -64,
+        terrain: Terrain::Stone,
+        seed: 404,
+        ..Default::default()
+    })
+    .unwrap();
+    // Disable built-in Resources so every ore block comes exclusively from CustomLayer::Ores.
+    dim.resources_level = 0;
+
+    // 1. Paint vanilla 1.21 OresLayer over the west half of tile (0, 0) (x = 0..64).
+    let vanilla_ores = CustomLayer::Ores(OresLayer::new("vanilla_ores", "Vanilla 1.21 Ores"));
+    let vanilla_key = vanilla_ores.layer_key();
+    for z in 0..64 {
+        for x in 0..64 {
+            dim.set_custom_layer_value_at(&vanilla_key, DataSize::Nibble, 0, x, z, 15);
+        }
+    }
+
+    // 2. Paint a dedicated Triangle-distribution ore layer over the east half (x = 64..128)
+    //    spanning y = 0..=100 (midpoint = 50), plus a tuff test band via StoneMix below y = 0.
+    let tri_ores = CustomLayer::Ores(OresLayer {
+        id: "tri_gold".into(),
+        name: "Triangle Gold".into(),
+        colour: [255, 220, 40],
+        pattern: OverlayPattern::Stipple,
+        entries: vec![OreEntry {
+            block: "minecraft:gold_ore".into(),
+            deepslate_block: Some("minecraft:deepslate_gold_ore".into()),
+            colour: [255, 220, 40],
+            intensity: 40.0,
+            variation: 10.0,
+            vein_size: 8,
+            min_y: 10,
+            max_y: 90,
+            distribution: OreDistribution::Triangle,
+        }],
+    });
+    let tri_key = tri_ores.layer_key();
+    for z in 0..64 {
+        for x in 64..128 {
+            dim.set_custom_layer_value_at(&tri_key, DataSize::Nibble, 0, x, z, 15);
+        }
+    }
+
+    let mut world = World::new("CustomOres", 404, dim);
+    world.add_custom_layer(vanilla_ores);
+    world.add_custom_layer(tri_ores);
+
+    let dir = temp_dir("custom-ores");
+    export(&world, &dir, &ExportOptions::default()).unwrap();
+
+    let mut region =
+        groundwork_anvil::RegionFile::open_read_only(dir.join("region").join("r.0.0.mca")).unwrap();
+
+    // Verify vanilla preset produces both normal and deepslate ores and never breaks bedrock.
+    let (mut stone_ores, mut deepslate_ores) = (0usize, 0usize);
+    for cz in 0..4 {
+        for cx in 0..4 {
+            let chunk = region.read_chunk(cx, cz).unwrap().unwrap();
+            for z in 0..16 {
+                for x in 0..16 {
+                    assert_eq!(block_at(&chunk, x, -64, z), "minecraft:bedrock");
+                }
+            }
+            stone_ores += count_blocks(&chunk, |b| b.ends_with("_ore") && !b.contains("deepslate"));
+            deepslate_ores += count_blocks(&chunk, |b| {
+                b.starts_with("minecraft:deepslate_") && b.ends_with("_ore")
+            });
+        }
+    }
+    assert!(
+        stone_ores > 100 && deepslate_ores > 100,
+        "expected abundant vanilla ores: stone={stone_ores}, deepslate={deepslate_ores}"
+    );
+
+    // Unpainted far chunk (7, 7) has zero ores.
+    let unpainted = region.read_chunk(7, 7).unwrap().unwrap();
+    assert_eq!(count_blocks(&unpainted, |b| b.ends_with("_ore")), 0);
+
+    // Verify Triangle distribution (min=10, max=90, midpoint=50) peaks around center vs edges.
+    let (mut edge_gold, mut mid_gold) = (0usize, 0usize);
+    for cz in 0..4 {
+        for cx in 4..8 {
+            let chunk = region.read_chunk(cx, cz).unwrap().unwrap();
+            for y in 10..=90 {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        if block_at(&chunk, x, y, z) == "minecraft:gold_ore" {
+                            if (35..=65).contains(&y) {
+                                mid_gold += 1;
+                            } else if !(25..=75).contains(&y) {
+                                edge_gold += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        mid_gold > edge_gold * 2,
+        "triangle distribution should concentrate near midpoint: mid={mid_gold}, edge={edge_gold}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Builds a minimal valid gzipped `.litematic` payload containing a 2×2×1 structure
+/// (one oak_log and one stair with facing=east).
+fn build_test_litematic_bytes() -> Vec<u8> {
+    use groundwork_nbt::{compound, to_bytes, Compression, List};
+
+    // Palette: 0 = air, 1 = oak_log[axis=y], 2 = stone_brick_stairs[facing=east,half=bottom]
+    let palette = List::compounds(vec![
+        compound! { "Name" => "minecraft:air" },
+        compound! {
+            "Name" => "minecraft:oak_log",
+            "Properties" => compound! { "axis" => "y" },
+        },
+        compound! {
+            "Name" => "minecraft:stone_brick_stairs",
+            "Properties" => compound! { "facing" => "east", "half" => "bottom" },
+        },
+    ]);
+
+    // Size (2, 2, 1) -> 4 blocks in Y->Z->X order:
+    // idx 0 (0,0,0) = 1 (oak_log), idx 1 (1,0,0) = 2 (stairs),
+    // idx 2 (0,1,0) = 1 (oak_log), idx 3 (1,1,0) = 0 (air).
+    // 2 bits per block -> bits [1, 2, 1, 0] = 1 | (2 << 2) | (1 << 4) | (0 << 6) = 0b00_01_10_01 = 25.
+    let block_states = Tag::LongArray(vec![25i64]);
+
+    let region = compound! {
+        "Position" => compound! { "x" => 0i32, "y" => 0i32, "z" => 0i32 },
+        "Size" => compound! { "x" => 2i32, "y" => 2i32, "z" => 1i32 },
+        "BlockStatePalette" => palette,
+        "BlockStates" => block_states,
+    };
+    let root = compound! {
+        "Version" => 6i32,
+        "Regions" => compound! { "Main" => region },
+    };
+    to_bytes("", &root, Compression::Gzip).unwrap()
+}
+
+#[test]
+fn custom_objects_expanded_attributes_litematic_and_cross_chunk_leaf_decay_bfs() {
+    let mut dim = generate(&GenerateOptions {
+        width_tiles: 1,
+        length_tiles: 1,
+        hilliness: 0.0,
+        base_height: 70.0,
+        water_level: -64,
+        terrain: Terrain::Stone,
+        seed: 515,
+        ..Default::default()
+    })
+    .unwrap();
+    dim.resources_level = 0;
+
+    // 1. Cross-chunk LeafDecayMode::Decay tree anchored at (15, 6) in chunk (0, 0):
+    //    - Trunk at dx=0, dy=0..=2 (oak_log)
+    //    - Branching leaves crossing into chunk (1, 0) at dy=2: dx=1 (dist 1), dx=2 (dist 2), dx=3 (dist 3)
+    //    - Detached leaf at dx=5, dy=2 (dist 7, separated by air at dx=4)
+    let decay_tree = CustomObject {
+        name: "DecayTree".into(),
+        dimensions: [6, 3, 1],
+        offset: [0, 0, 0],
+        blocks: vec![
+            ObjectBlock {
+                dx: 0,
+                dy: 0,
+                dz: 0,
+                block: "minecraft:oak_log[axis=y]".into(),
+            },
+            ObjectBlock {
+                dx: 0,
+                dy: 1,
+                dz: 0,
+                block: "minecraft:oak_log[axis=y]".into(),
+            },
+            ObjectBlock {
+                dx: 0,
+                dy: 2,
+                dz: 0,
+                block: "minecraft:oak_log[axis=y]".into(),
+            },
+            ObjectBlock {
+                dx: 1,
+                dy: 2,
+                dz: 0,
+                block: "minecraft:oak_leaves[persistent=true,distance=7]".into(),
+            },
+            ObjectBlock {
+                dx: 2,
+                dy: 2,
+                dz: 0,
+                block: "minecraft:oak_leaves[persistent=true,distance=7]".into(),
+            },
+            ObjectBlock {
+                dx: 3,
+                dy: 2,
+                dz: 0,
+                block: "minecraft:oak_leaves[persistent=true,distance=7]".into(),
+            },
+            ObjectBlock {
+                dx: 5,
+                dy: 2,
+                dz: 0,
+                block: "minecraft:oak_leaves[persistent=true,distance=1]".into(),
+            },
+        ],
+        random_rotation: false,
+        random_mirror: false,
+        leaf_decay: LeafDecayMode::Decay,
+        ..CustomObject::default()
+    };
+    let decay_layer = CustomLayer::Objects(CustomObjectLayer {
+        id: "decay_trees".into(),
+        name: "Decay Trees".into(),
+        colour: [40, 180, 40],
+        pattern: OverlayPattern::Stipple,
+        objects: vec![decay_tree],
+        sparsity: 1,
+    });
+    dim.set_custom_layer_value_at(&decay_layer.layer_key(), DataSize::Nibble, 0, 15, 6, 15);
+
+    // 2. LeafDecayMode::Persist shrub at (4, 6) in chunk (0, 0).
+    let persist_shrub = CustomObject {
+        name: "PersistShrub".into(),
+        dimensions: [1, 1, 1],
+        offset: [0, 0, 0],
+        blocks: vec![ObjectBlock {
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            block: "minecraft:spruce_leaves[persistent=false]".into(),
+        }],
+        random_rotation: false,
+        random_mirror: false,
+        leaf_decay: LeafDecayMode::Persist,
+        ..CustomObject::default()
+    };
+    let persist_layer = CustomLayer::Objects(CustomObjectLayer {
+        id: "persist_shrubs".into(),
+        name: "Persist Shrubs".into(),
+        colour: [20, 120, 60],
+        pattern: OverlayPattern::Stipple,
+        objects: vec![persist_shrub],
+        sparsity: 1,
+    });
+    dim.set_custom_layer_value_at(&persist_layer.layer_key(), DataSize::Nibble, 0, 4, 6, 15);
+
+    // 3. Underwater pond in chunk (2, 0) (x = 32..48, z = 0..16, floor=60, water=66)
+    //    testing WaterlogMode::Managed vs WaterlogMode::AsExported with place_under_water.
+    for z in 0..16 {
+        for x in 32..48 {
+            dim.set_height_at(x, z, 60.0);
+            dim.set_water_level_at(x, z, 66);
+        }
+    }
+    let managed_wl = CustomObject {
+        name: "ManagedWaterlog".into(),
+        dimensions: [1, 1, 1],
+        offset: [0, 0, 0],
+        blocks: vec![ObjectBlock {
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            block: "minecraft:oak_stairs[facing=north,half=bottom]".into(),
+        }],
+        random_rotation: false,
+        random_mirror: false,
+        place_on_land: false,
+        place_under_water: true,
+        waterlogging: WaterlogMode::Managed,
+        ..CustomObject::default()
+    };
+    let managed_wl_layer = CustomLayer::Objects(CustomObjectLayer {
+        id: "wl_managed".into(),
+        name: "WL Managed".into(),
+        colour: [40, 100, 220],
+        pattern: OverlayPattern::Stipple,
+        objects: vec![managed_wl],
+        sparsity: 1,
+    });
+    dim.set_custom_layer_value_at(
+        &managed_wl_layer.layer_key(),
+        DataSize::Nibble,
+        0,
+        36,
+        6,
+        15,
+    );
+
+    let verbatim_wl = CustomObject {
+        name: "VerbatimWaterlog".into(),
+        dimensions: [1, 1, 1],
+        offset: [0, 0, 0],
+        blocks: vec![ObjectBlock {
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            block: "minecraft:oak_stairs[facing=north,half=bottom,waterlogged=false]".into(),
+        }],
+        random_rotation: false,
+        random_mirror: false,
+        place_on_land: false,
+        place_under_water: true,
+        waterlogging: WaterlogMode::AsExported,
+        ..CustomObject::default()
+    };
+    let verbatim_wl_layer = CustomLayer::Objects(CustomObjectLayer {
+        id: "wl_verbatim".into(),
+        name: "WL Verbatim".into(),
+        colour: [40, 150, 220],
+        pattern: OverlayPattern::Stipple,
+        objects: vec![verbatim_wl],
+        sparsity: 1,
+    });
+    dim.set_custom_layer_value_at(
+        &verbatim_wl_layer.layer_key(),
+        DataSize::Nibble,
+        0,
+        40,
+        6,
+        15,
+    );
+
+    // 4. ReplaceUnderground::Never + replace_with_air + FixedHeight in chunk (3, 0).
+    //    - ReplaceUnderground::Never at (52, 6): root at dy=-1 must NOT overwrite y=70 stone,
+    //      while cap at dy=0 places emerald_block at y=71.
+    let no_ug = CustomObject {
+        name: "NoUnderground".into(),
+        dimensions: [1, 2, 1],
+        offset: [0, 0, 0],
+        blocks: vec![
+            ObjectBlock {
+                dx: 0,
+                dy: -1,
+                dz: 0,
+                block: "minecraft:gold_block".into(),
+            },
+            ObjectBlock {
+                dx: 0,
+                dy: 0,
+                dz: 0,
+                block: "minecraft:emerald_block".into(),
+            },
+        ],
+        random_rotation: false,
+        random_mirror: false,
+        replace_underground: ReplaceUnderground::Never,
+        ..CustomObject::default()
+    };
+    let no_ug_layer = CustomLayer::Objects(CustomObjectLayer {
+        id: "no_ug".into(),
+        name: "No UG".into(),
+        colour: [180, 180, 40],
+        pattern: OverlayPattern::Stipple,
+        objects: vec![no_ug],
+        sparsity: 1,
+    });
+    dim.set_custom_layer_value_at(&no_ug_layer.layer_key(), DataSize::Nibble, 0, 52, 6, 15);
+
+    //    - replace_with_air: sponge at dy=-1 carves air into y=70 stone (ReplaceUnderground::Always).
+    let carver = CustomObject {
+        name: "AirCarver".into(),
+        dimensions: [1, 2, 1],
+        offset: [0, 0, 0],
+        blocks: vec![
+            ObjectBlock {
+                dx: 0,
+                dy: -1,
+                dz: 0,
+                block: "minecraft:sponge".into(),
+            },
+            ObjectBlock {
+                dx: 0,
+                dy: 0,
+                dz: 0,
+                block: "minecraft:diamond_block".into(),
+            },
+        ],
+        random_rotation: false,
+        random_mirror: false,
+        replace_underground: ReplaceUnderground::Always,
+        replace_with_air: Some("minecraft:sponge".into()),
+        ..CustomObject::default()
+    };
+    let carver_layer = CustomLayer::Objects(CustomObjectLayer {
+        id: "carver".into(),
+        name: "Carver".into(),
+        colour: [220, 220, 80],
+        pattern: OverlayPattern::Stipple,
+        objects: vec![carver],
+        sparsity: 1,
+    });
+    dim.set_custom_layer_value_at(&carver_layer.layer_key(), DataSize::Nibble, 0, 56, 6, 15);
+
+    //    - FixedHeight object at (60, 6) placed at absolute y = 100.
+    let floating = CustomObject {
+        name: "FloatingBeacon".into(),
+        dimensions: [1, 1, 1],
+        offset: [0, 0, 0],
+        blocks: vec![ObjectBlock {
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            block: "minecraft:glowstone".into(),
+        }],
+        random_rotation: false,
+        random_mirror: false,
+        placement: ObjectPlacement::FixedHeight,
+        height_offset: 100,
+        place_on_air: true,
+        ..CustomObject::default()
+    };
+    let floating_layer = CustomLayer::Objects(CustomObjectLayer {
+        id: "floating".into(),
+        name: "Floating".into(),
+        colour: [255, 255, 160],
+        pattern: OverlayPattern::Stipple,
+        objects: vec![floating],
+        sparsity: 1,
+    });
+    dim.set_custom_layer_value_at(&floating_layer.layer_key(), DataSize::Nibble, 0, 60, 6, 15);
+
+    // 5. Parsed `.litematic` object exported in chunk (4, 0) at (68, 6).
+    let mut litematic_obj =
+        CustomObject::from_litematic_bytes("TestLitematic", &build_test_litematic_bytes()).unwrap();
+    litematic_obj.zero_offset();
+    litematic_obj.random_rotation = false;
+    litematic_obj.random_mirror = false;
+    let litematic_layer = CustomLayer::Objects(CustomObjectLayer {
+        id: "litematic".into(),
+        name: "Litematic".into(),
+        colour: [160, 80, 220],
+        pattern: OverlayPattern::Stipple,
+        objects: vec![litematic_obj],
+        sparsity: 1,
+    });
+    dim.set_custom_layer_value_at(&litematic_layer.layer_key(), DataSize::Nibble, 0, 68, 6, 15);
+
+    // 6. CollideMode::SolidBlocks prevents overlapping placement when two layers target (74, 6).
+    let first_pillar = CustomObject {
+        name: "FirstPillar".into(),
+        dimensions: [1, 1, 1],
+        offset: [0, 0, 0],
+        blocks: vec![ObjectBlock {
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            block: "minecraft:iron_block".into(),
+        }],
+        random_rotation: false,
+        random_mirror: false,
+        collide_mode: CollideMode::None,
+        ..CustomObject::default()
+    };
+    let second_pillar = CustomObject {
+        name: "SecondPillar".into(),
+        dimensions: [1, 1, 1],
+        offset: [0, 0, 0],
+        blocks: vec![ObjectBlock {
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            block: "minecraft:redstone_block".into(),
+        }],
+        random_rotation: false,
+        random_mirror: false,
+        collide_mode: CollideMode::SolidBlocks,
+        ..CustomObject::default()
+    };
+    let first_layer = CustomLayer::Objects(CustomObjectLayer {
+        id: "pillar_1".into(),
+        name: "Pillar 1".into(),
+        colour: [200, 200, 200],
+        pattern: OverlayPattern::Stipple,
+        objects: vec![first_pillar],
+        sparsity: 1,
+    });
+    let second_layer = CustomLayer::Objects(CustomObjectLayer {
+        id: "pillar_2".into(),
+        name: "Pillar 2".into(),
+        colour: [200, 40, 40],
+        pattern: OverlayPattern::Stipple,
+        objects: vec![second_pillar],
+        sparsity: 1,
+    });
+    dim.set_custom_layer_value_at(&first_layer.layer_key(), DataSize::Nibble, 0, 74, 6, 15);
+    dim.set_custom_layer_value_at(&second_layer.layer_key(), DataSize::Nibble, 0, 74, 6, 15);
+
+    let mut world = World::new("ExpandedObjects", 515, dim);
+    for layer in [
+        decay_layer,
+        persist_layer,
+        managed_wl_layer,
+        verbatim_wl_layer,
+        no_ug_layer,
+        carver_layer,
+        floating_layer,
+        litematic_layer,
+        first_layer,
+        second_layer,
+    ] {
+        world.add_custom_layer(layer);
+    }
+
+    let dir = temp_dir("expanded-objects");
+    export(&world, &dir, &ExportOptions::default()).unwrap();
+
+    let mut region =
+        groundwork_anvil::RegionFile::open_read_only(dir.join("region").join("r.0.0.mca")).unwrap();
+    let chunk0 = region.read_chunk(0, 0).unwrap().unwrap();
+    let chunk1 = region.read_chunk(1, 0).unwrap().unwrap();
+    let chunk2 = region.read_chunk(2, 0).unwrap().unwrap();
+    let chunk3 = region.read_chunk(3, 0).unwrap().unwrap();
+    let chunk4 = region.read_chunk(4, 0).unwrap().unwrap();
+
+    // Verify cross-chunk LeafDecayMode::Decay BFS distances!
+    assert_eq!(block_at(&chunk0, 15, 73, 6), "minecraft:oak_log");
+    for (lx, expected_dist) in [(0, "1"), (1, "2"), (2, "3"), (4, "7")] {
+        let (name, props) = block_state_at(&chunk1, lx, 73, 6);
+        assert_eq!(name, "minecraft:oak_leaves", "at chunk1 lx={lx}");
+        assert_eq!(
+            props.get("persistent").map(String::as_str),
+            Some("false"),
+            "leaf must have persistent=false at lx={lx}"
+        );
+        assert_eq!(
+            props.get("distance").map(String::as_str),
+            Some(expected_dist),
+            "unexpected BFS distance at lx={lx}"
+        );
+    }
+
+    // Verify LeafDecayMode::Persist.
+    let (p_name, p_props) = block_state_at(&chunk0, 4, 71, 6);
+    assert_eq!(p_name, "minecraft:spruce_leaves");
+    assert_eq!(p_props.get("persistent").map(String::as_str), Some("true"));
+
+    // Verify WaterlogMode::Managed vs AsExported underwater (y = 61 inside water 61..=66).
+    let (mw_name, mw_props) = block_state_at(&chunk2, 4, 61, 6);
+    assert_eq!(mw_name, "minecraft:oak_stairs");
+    assert_eq!(
+        mw_props.get("waterlogged").map(String::as_str),
+        Some("true")
+    );
+    let (vw_name, vw_props) = block_state_at(&chunk2, 8, 61, 6);
+    assert_eq!(vw_name, "minecraft:oak_stairs");
+    assert_eq!(
+        vw_props.get("waterlogged").map(String::as_str),
+        Some("false")
+    );
+
+    // Verify ReplaceUnderground::Never, replace_with_air, and FixedHeight in chunk (3, 0).
+    assert_eq!(block_at(&chunk3, 4, 70, 6), "minecraft:stone"); // root skipped
+    assert_eq!(block_at(&chunk3, 4, 71, 6), "minecraft:emerald_block");
+    assert_eq!(block_at(&chunk3, 8, 70, 6), "minecraft:air"); // sponge carved air
+    assert_eq!(block_at(&chunk3, 8, 71, 6), "minecraft:diamond_block");
+    assert_eq!(block_at(&chunk3, 12, 100, 6), "minecraft:glowstone"); // FixedHeight = 100
+    assert_eq!(block_at(&chunk3, 12, 71, 6), "minecraft:air");
+
+    // Verify .litematic export and CollideMode::SolidBlocks in chunk (4, 0).
+    assert_eq!(block_at(&chunk4, 4, 71, 6), "minecraft:oak_log");
+    assert_eq!(block_at(&chunk4, 4, 72, 6), "minecraft:oak_log");
+    let (ls_name, ls_props) = block_state_at(&chunk4, 5, 71, 6);
+    assert_eq!(ls_name, "minecraft:stone_brick_stairs");
+    assert_eq!(ls_props.get("facing").map(String::as_str), Some("east"));
+    // Second pillar collided with iron_block under CollideMode::SolidBlocks and was rejected.
+    assert_eq!(block_at(&chunk4, 10, 71, 6), "minecraft:iron_block");
+
     std::fs::remove_dir_all(&dir).ok();
 }

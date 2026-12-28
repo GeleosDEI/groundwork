@@ -1,6 +1,6 @@
 //! Builds the NBT for one 1.18+ chunk from a tile.
 
-use crate::materials::{Materials, Plant};
+use crate::materials::{smooth_snow_block, Materials, Plant};
 use groundwork_core::dimension::split;
 use groundwork_core::noise::hash01;
 use groundwork_core::{
@@ -17,6 +17,7 @@ const STONE: &str = "minecraft:stone";
 pub struct Context<'a> {
     pub data_version: i32,
     pub world_seed: u64,
+    pub smooth_snow: bool,
     pub materials: Materials,
     pub caverns: groundwork_core::noise::PerlinNoise,
     /// Lookup table indexed by custom terrain slot (`1..=96`).
@@ -35,6 +36,7 @@ impl<'a> Context<'a> {
         Context {
             data_version,
             world_seed: world.seed,
+            smooth_snow: world.smooth_snow,
             materials: Materials::new(dim.seed),
             // CavernsExporter seeds its noise with the world seed plus this.
             caverns: groundwork_core::noise::PerlinNoise::new(dim.seed.wrapping_add(53_123_467)),
@@ -192,10 +194,64 @@ impl Blocks {
     }
 }
 
+/// Per-4×4×4-cell 3D biome grid for a chunk, allowing vertical biome overrides
+/// (such as custom cave biomes) on top of column-wide surface biomes.
+pub(crate) struct Biomes3D {
+    min_sy: i32,
+    num_sections: usize,
+    /// Flat array indexed by `((sy - min_sy) * 64) + by * 16 + bz * 4 + bx`.
+    cells: Vec<u8>,
+}
+
+impl Biomes3D {
+    /// Initializes every vertical 4×4×4 cell from the 4×4 column biomes.
+    pub(crate) fn from_columns(min_y: i32, max_y: i32, columns: &[[u8; 4]; 4]) -> Self {
+        let min_sy = min_y.div_euclid(16);
+        let max_sy = (max_y - 1).div_euclid(16);
+        let num_sections = (max_sy - min_sy + 1).max(0) as usize;
+        let mut cells = Vec::with_capacity(num_sections * 64);
+        for _ in 0..num_sections {
+            for _by in 0..4 {
+                for row in columns {
+                    cells.extend_from_slice(row);
+                }
+            }
+        }
+        Biomes3D {
+            min_sy,
+            num_sections,
+            cells,
+        }
+    }
+
+    /// Sets the biome for one 4×4×4 cell (`bx, bz` in `0..4`, `cell_y = y.div_euclid(4)`).
+    pub(crate) fn set_biome_3d(&mut self, bx: usize, cell_y: i32, bz: usize, biome_id: u8) {
+        if bx >= 4 || bz >= 4 {
+            return;
+        }
+        let sy = cell_y.div_euclid(4);
+        let rel_sy = sy - self.min_sy;
+        if rel_sy < 0 || rel_sy as usize >= self.num_sections {
+            return;
+        }
+        let by = cell_y.rem_euclid(4) as usize;
+        let idx = (rel_sy as usize) * 64 + by * 16 + bz * 4 + bx;
+        self.cells[idx] = biome_id;
+    }
+
+    /// Encodes the 64 biome cells of section `sy` into an Anvil `biomes` container.
+    pub(crate) fn section_container(&self, sy: i32) -> Compound {
+        let rel_sy = (sy - self.min_sy).clamp(0, self.num_sections.saturating_sub(1) as i32);
+        let base = (rel_sy as usize) * 64;
+        let slice = &self.cells[base..base + 64];
+        biome_cells_container(slice)
+    }
+}
+
 /// Intermediate generated chunk data before Anvil section serialization.
 pub(crate) struct BuiltChunk {
     pub blocks: Blocks,
-    pub column_biomes: [[u8; 4]; 4],
+    pub biomes: Biomes3D,
     pub surface_heights: [[i32; 16]; 16],
     pub is_void: [[bool; 16]; 16],
 }
@@ -349,18 +405,38 @@ pub(crate) fn build_blocks(
                     "minecraft:water" | "minecraft:lava"
                 )
             {
-                blocks.set(lx, height + 1, lz, snow_id);
+                let id = if ctx.smooth_snow {
+                    blocks.id(smooth_snow_block(tile.height(tx, ty)))
+                } else {
+                    snow_id
+                };
+                blocks.set(lx, height + 1, lz, id);
             }
             if !frost && !lava && custom_terrain.is_none() {
                 let depth = if underwater { water - height } else { 0 };
-                if let Some(plant) = ctx.materials.surface_plant(terrain, wx, wz, depth) {
+                if let Some(mut plant) = ctx.materials.surface_plant(terrain, wx, wz, depth) {
+                    if ctx.smooth_snow && plant == Plant::Single("minecraft:snow") {
+                        plant = Plant::Single(smooth_snow_block(tile.height(tx, ty)));
+                    }
                     place_plant(&mut blocks, lx, lz, height, max_y, plant);
                 }
             }
         }
     }
 
+    let mut biomes = Biomes3D::from_columns(min_y, max_y, &column_biomes);
+
     crate::underground::resources(dim, &mut blocks, &columns, chunk_x, chunk_z, min_y);
+    crate::custom::ores(
+        dim,
+        ctx,
+        &mut blocks,
+        &columns,
+        chunk_x,
+        chunk_z,
+        min_y,
+        max_y,
+    );
     crate::underground::caverns(
         dim,
         &ctx.caverns,
@@ -369,6 +445,18 @@ pub(crate) fn build_blocks(
         chunk_x,
         chunk_z,
         min_y,
+    );
+    crate::custom::caves(
+        dim,
+        ctx,
+        &mut blocks,
+        &columns,
+        &mut biomes,
+        &mut problems,
+        chunk_x,
+        chunk_z,
+        min_y,
+        max_y,
     );
     crate::custom::ground_cover(
         dim,
@@ -383,7 +471,16 @@ pub(crate) fn build_blocks(
     );
     crate::custom::plants(tile, ctx, &mut blocks, &columns, chunk_x, chunk_z, max_y);
     crate::trees::place(dim, &mut blocks, chunk_x, chunk_z, max_y);
-    crate::custom::objects(dim, ctx, &mut blocks, chunk_x, chunk_z, min_y, max_y);
+    crate::custom::objects(
+        dim,
+        ctx,
+        &mut blocks,
+        &columns,
+        chunk_x,
+        chunk_z,
+        min_y,
+        max_y,
+    );
 
     if !problems.is_empty() {
         warnings.lock().unwrap().extend(problems);
@@ -391,7 +488,7 @@ pub(crate) fn build_blocks(
 
     BuiltChunk {
         blocks,
-        column_biomes,
+        biomes,
         surface_heights: columns.height,
         is_void,
     }
@@ -409,7 +506,6 @@ pub fn build(
     warnings: &Mutex<Vec<String>>,
 ) -> Compound {
     let built = build_blocks(dim, tile, chunk_x, chunk_z, min_y, max_y, ctx, warnings);
-    let biome_tag = biome_container(&built.column_biomes);
     let mut sections = Vec::new();
     for sy in min_y.div_euclid(16)..=(max_y - 1).div_euclid(16) {
         let start = ((sy * 16 - min_y) * 256) as usize;
@@ -417,7 +513,7 @@ pub fn build(
         sections.push(compound! {
             "Y" => sy as i8,
             "block_states" => block_container(&built.blocks, indices),
-            "biomes" => biome_tag.clone(),
+            "biomes" => built.biomes.section_container(sy),
         });
     }
 
@@ -566,21 +662,16 @@ pub(crate) fn block_container(blocks: &Blocks, indices: &[u16]) -> Compound {
     c
 }
 
-/// Biomes are 4×4×4 cells; the Rust model has one biome per column, so all
-/// four vertical cells of a section share it.
-pub(crate) fn biome_container(columns: &[[u8; 4]; 4]) -> Compound {
+/// Encodes 64 4×4×4 biome cells (ordered `by`, `bz`, `bx`) into an Anvil `biomes` compound.
+fn biome_cells_container(slice: &[u8]) -> Compound {
     let mut palette: Vec<u8> = Vec::new();
-    let mut cells = Vec::with_capacity(64);
-    for _y in 0..4 {
-        for row in columns {
-            for &b in row {
-                let i = palette.iter().position(|&p| p == b).unwrap_or_else(|| {
-                    palette.push(b);
-                    palette.len() - 1
-                });
-                cells.push(i as u16);
-            }
-        }
+    let mut cells = Vec::with_capacity(slice.len());
+    for &b in slice {
+        let i = palette.iter().position(|&p| p == b).unwrap_or_else(|| {
+            palette.push(b);
+            palette.len() - 1
+        });
+        cells.push(i as u16);
     }
     let names = palette
         .iter()
