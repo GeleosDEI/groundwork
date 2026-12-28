@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Groundwork
+GenericName=Minecraft Map Painter
+Comment=Sculpt, erode, paint, and export Minecraft worlds
+Exec=/usr/bin/groundwork %f
+Icon=groundwork
+Terminal=false
+Categories=Graphics;Game;Utility;
+Keywords=minecraft;world;map;terrain;painter;editor;worldpainter;
+MimeType=application/x-groundwork-world;
+StartupNotify=true
+StartupWMClass=groundwork

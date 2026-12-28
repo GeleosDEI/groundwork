@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Groundwork">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#13161c"/>
+      <stop offset="100%" stop-color="#0b0d11"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#272c37" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#123d30" stop-opacity="0.7"/>
+    </linearGradient>
+    <linearGradient id="peakLit" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="45%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="peakShade" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#123d30"/>
+    </linearGradient>
+    <linearGradient id="ridgeLit" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Dark rounded app tile -->
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="2.5"/>
+
+  <!-- Isometric terrain slab (left and right bedrock walls) -->
+  <polygon points="18,76 64,102 64,111 18,85" fill="#1a1e26"/>
+  <polygon points="110,76 64,102 64,111 110,85" fill="#13161c"/>
+
+  <!-- Isometric terrain top diamond -->
+  <polygon points="64,50 110,76 64,102 18,76" fill="#123d30" stroke="#34d399" stroke-opacity="0.35" stroke-width="1.25"/>
+
+  <!-- Subtle contour terrace inside diamond -->
+  <polygon points="64,58 96,76 64,94 32,76" fill="#0f2f26"/>
+
+  <!-- Secondary emerald hill on left -->
+  <polygon points="44,53 56,74 30,75" fill="url(#ridgeLit)"/>
+  <polygon points="44,53 56,74 47,78" fill="#065f46"/>
+
+  <!-- Primary faceted emerald mountain peak -->
+  <polygon points="68,26 46,79 71,86" fill="url(#peakLit)"/>
+  <polygon points="68,26 98,74 71,86" fill="url(#peakShade)"/>
+
+  <!-- Crisp highlight crest on main peak -->
+  <polygon points="68,26 60,46 69,49 77,42" fill="#d1fae5" fill-opacity="0.85"/>
+  <polyline points="46,79 68,26 98,74" fill="none" stroke="#a7f3d0" stroke-opacity="0.45" stroke-width="1.2" stroke-linejoin="round"/>
+</svg>

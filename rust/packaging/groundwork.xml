@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-groundwork-world">
+    <comment>Groundwork World File</comment>
+    <generic-icon name="groundwork"/>
+    <magic priority="60">
+      <match type="string" offset="0" value="GWRK"/>
+    </magic>
+    <glob pattern="*.gwork"/>
+  </mime-type>
+</mime-info>
