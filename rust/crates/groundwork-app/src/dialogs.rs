@@ -1145,6 +1145,30 @@ pub fn normalize_mixed_material(material: &MixedMaterial) -> MixedMaterial {
 
 /// Reusable editor widget for [`MixedMaterial`] (mode, layer scale, and block rows).
 pub fn show_mixed_material_editor(ui: &mut egui::Ui, id_salt: &str, material: &mut MixedMaterial) {
+    show_mixed_material_editor_measured(ui, id_salt, material, None);
+}
+
+/// Measured row geometry recorded during tests to verify uniform row alignment.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct MaterialRowMetrics {
+    row_rect: Rect,
+    block_rect: Rect,
+    close_rect: Rect,
+}
+
+#[cfg(not(test))]
+type RowMetricsSink<'a> = Option<&'a mut ()>;
+
+#[cfg(test)]
+type RowMetricsSink<'a> = Option<&'a mut Vec<MaterialRowMetrics>>;
+
+fn show_mixed_material_editor_measured(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    material: &mut MixedMaterial,
+    mut metrics: RowMetricsSink<'_>,
+) {
     if material.rows.is_empty() {
         material.rows.push(MaterialRow {
             block: "minecraft:stone".into(),
@@ -1199,61 +1223,99 @@ pub fn show_mixed_material_editor(ui: &mut egui::Ui, id_salt: &str, material: &m
         .max_height(175.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            const GAP: f32 = 6.0;
+            const ROW_H: f32 = 26.0;
+            const WEIGHT_W: f32 = 76.0;
+            const SCALE_W: f32 = 66.0;
+            const CLOSE_W: f32 = 24.0;
+            const MIN_BLOCK_W: f32 = 80.0;
+
             ui.spacing_mut().item_spacing.y = 4.0;
+
+            // Compute fixed column widths ONCE before the loop (reserving floating scrollbar
+            // clearance) so rows cannot expand ScrollArea's max_rect in a staircase feedback loop.
+            let scroll_reserve = if ui.spacing().scroll.floating {
+                ui.spacing().scroll.bar_width + 2.0
+            } else {
+                0.0
+            };
+            let fixed_w = CLOSE_W
+                + GAP
+                + if show_weight { WEIGHT_W + GAP } else { 0.0 }
+                + if show_scale { SCALE_W + GAP } else { 0.0 };
+            let available_row_w =
+                (ui.available_width() - scroll_reserve).max(fixed_w + MIN_BLOCK_W);
+            let block_w = (available_row_w - fixed_w).max(MIN_BLOCK_W);
+            let row_w = block_w + fixed_w;
+
             let row_count = material.rows.len();
             for (idx, row) in material.rows.iter_mut().enumerate() {
                 ui.push_id(idx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let extra_w = (if show_weight { 74.0 } else { 0.0 })
-                            + (if show_scale { 66.0 } else { 0.0 })
-                            + 30.0;
-                        let block_w = (ui.available_width() - extra_w).max(140.0);
-                        blocks::block_id_edit(
-                            ui,
-                            (id_salt, "block", idx),
-                            &mut row.block,
-                            "minecraft:mossy_cobblestone",
-                            block_w,
-                        );
-                        if show_weight {
-                            ui.add_sized(
-                                [68.0, 26.0],
-                                egui::DragValue::new(&mut row.occurrence)
-                                    .range(1..=10_000)
-                                    .prefix("wt "),
-                            )
-                            .on_hover_text("Relative occurrence weight");
-                        }
-                        if show_scale {
-                            ui.add_sized(
-                                [60.0, 26.0],
-                                egui::DragValue::new(&mut row.scale)
-                                    .range(1.0..=256.0)
-                                    .speed(0.5)
-                                    .max_decimals(1)
-                                    .prefix("sz "),
-                            )
-                            .on_hover_text("3D blob size in blocks");
-                        }
-                        if ui
-                            .add_enabled_ui(row_count > 1, |ui| {
-                                icons::square_icon_button(
-                                    ui,
-                                    Icon::Close,
-                                    11.0,
-                                    vec2(24.0, 24.0),
-                                    6.0,
-                                    false,
+                    let row_resp = ui.allocate_ui_with_layout(
+                        vec2(row_w, ROW_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = GAP;
+                            ui.spacing_mut().button_padding = vec2(5.0, 3.0);
+                            ui.spacing_mut().interact_size = vec2(0.0, ROW_H);
+
+                            let block_resp = blocks::block_id_edit(
+                                ui,
+                                (id_salt, "block", idx),
+                                &mut row.block,
+                                "minecraft:mossy_cobblestone",
+                                block_w,
+                            );
+                            if show_weight {
+                                ui.add_sized(
+                                    [WEIGHT_W, ROW_H],
+                                    egui::DragValue::new(&mut row.occurrence)
+                                        .range(1..=10_000)
+                                        .prefix("wt "),
                                 )
-                            })
-                            .inner
-                            .on_hover_text("Remove block")
-                            .clicked()
-                        {
-                            remove_idx = Some(idx);
-                        }
-                    });
+                                .on_hover_text("Relative occurrence weight");
+                            }
+                            if show_scale {
+                                ui.add_sized(
+                                    [SCALE_W, ROW_H],
+                                    egui::DragValue::new(&mut row.scale)
+                                        .range(1.0..=256.0)
+                                        .speed(0.5)
+                                        .max_decimals(1)
+                                        .prefix("sz "),
+                                )
+                                .on_hover_text("3D blob size in blocks");
+                            }
+                            let close_resp = ui
+                                .add_enabled_ui(row_count > 1, |ui| {
+                                    icons::square_icon_button(
+                                        ui,
+                                        Icon::Close,
+                                        11.0,
+                                        vec2(CLOSE_W, 24.0),
+                                        6.0,
+                                        false,
+                                    )
+                                })
+                                .inner
+                                .on_hover_text("Remove block");
+                            if close_resp.clicked() {
+                                remove_idx = Some(idx);
+                            }
+                            (block_resp.rect, close_resp.rect)
+                        },
+                    );
+                    #[cfg(test)]
+                    if let Some(sink) = metrics.as_deref_mut() {
+                        let (block_rect, close_rect) = row_resp.inner;
+                        sink.push(MaterialRowMetrics {
+                            row_rect: row_resp.response.rect,
+                            block_rect,
+                            close_rect,
+                        });
+                    }
+                    #[cfg(not(test))]
+                    let _ = (&row_resp, &mut metrics);
                 });
             }
         });
@@ -1614,6 +1676,14 @@ impl CustomObjectLayerForm {
                         );
                     }
                     ui.spacing_mut().item_spacing.y = 6.0;
+                    // Fix card inner width once before the loop so cards stay uniform and clear
+                    // floating scrollbars instead of feeding back into ScrollArea::max_rect.
+                    let scroll_reserve = if ui.spacing().scroll.floating {
+                        ui.spacing().scroll.bar_width + 2.0
+                    } else {
+                        0.0
+                    };
+                    let card_inner_w = (ui.available_width() - scroll_reserve - 20.0).max(200.0);
                     for (idx, obj) in self.objects.iter_mut().enumerate() {
                         ui.push_id(idx, |ui| {
                             egui::Frame::none()
@@ -1622,7 +1692,7 @@ impl CustomObjectLayerForm {
                                 .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
                                 .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                                    ui.set_width(card_inner_w);
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(&obj.name).strong());
                                         let [w, h, l] = obj.dimensions;
@@ -2820,6 +2890,13 @@ impl PlantsLayerForm {
                             );
                         }
                         ui.spacing_mut().item_spacing.y = 6.0;
+                        let scroll_reserve = if ui.spacing().scroll.floating {
+                            ui.spacing().scroll.bar_width + 2.0
+                        } else {
+                            0.0
+                        };
+                        let card_inner_w =
+                            (ui.available_width() - scroll_reserve - 16.0).max(160.0);
                         for (idx, entry) in self.plants.iter_mut().enumerate() {
                             ui.push_id(idx, |ui| {
                                 egui::Frame::none()
@@ -2828,7 +2905,7 @@ impl PlantsLayerForm {
                                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
                                     .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                                     .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
+                                        ui.set_width(card_inner_w);
                                         ui.horizontal(|ui| {
                                             ui.label(RichText::new(entry.species.name()).strong());
                                             ui.with_layout(
@@ -3966,6 +4043,14 @@ impl OresLayerForm {
                         );
                     }
                     ui.spacing_mut().item_spacing.y = 5.0;
+                    // Compute fixed card inner width once before the loop so all ore cards align
+                    // uniformly and clear floating scrollbars without expanding ScrollArea.
+                    let scroll_reserve = if ui.spacing().scroll.floating {
+                        ui.spacing().scroll.bar_width + 2.0
+                    } else {
+                        0.0
+                    };
+                    let card_inner_w = (ui.available_width() - scroll_reserve - 16.0).max(480.0);
                     for (idx, entry) in self.entries.iter_mut().enumerate() {
                         ui.push_id(idx, |ui| {
                             egui::Frame::none()
@@ -3974,7 +4059,7 @@ impl OresLayerForm {
                                 .stroke(Stroke::new(1.0_f32, theme::BORDER))
                                 .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                                    ui.set_width(card_inner_w);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.color_edit_button_srgb(&mut entry.colour);
@@ -4522,5 +4607,232 @@ mod tests {
         // ExportForm defaults free_memory to false.
         let export_form = ExportForm::new("MyWorld");
         assert!(!export_form.free_memory);
+    }
+
+    #[test]
+    fn mixed_material_editor_rows_have_uniform_width_and_aligned_close_buttons() {
+        let make_rows = |count: usize| -> Vec<MaterialRow> {
+            let blocks = [
+                "minecraft:air",
+                "minecraft:moss_block",
+                "minecraft:cobblestone",
+                "minecraft:deepslate_bricks",
+                "minecraft:waxed_weathered_cut_copper_stairs[facing=north]",
+                "minecraft:polished_blackstone_brick_wall",
+            ];
+            let weights = [1, 50, 500, 1000, 10_000, 250];
+            let scales = [1.0, 16.0, 64.5, 128.0, 256.0, 8.5];
+            (0..count)
+                .map(|i| MaterialRow {
+                    block: blocks[i % blocks.len()].into(),
+                    occurrence: weights[i % weights.len()],
+                    scale: scales[i % scales.len()],
+                })
+                .collect()
+        };
+
+        let modes = [
+            MaterialMode::Simple,
+            MaterialMode::Blobs,
+            MaterialMode::Noise,
+            MaterialMode::Layered,
+        ];
+
+        for mode in modes {
+            for container_w in [464.0_f32, 312.0_f32] {
+                let ctx = egui::Context::default();
+                theme::apply(&ctx);
+
+                // Measure 1-row baseline width, then grow to 6 rows and 20 rows across frames.
+                let mut baseline_total_w = None;
+                for row_count in [1usize, 6, 20] {
+                    let mut material = MixedMaterial {
+                        mode,
+                        rows: make_rows(row_count),
+                        layer_scale: 4.0,
+                    };
+                    let mut recorded = Vec::new();
+                    let mut total_w = 0.0;
+
+                    for _frame in 0..3 {
+                        recorded.clear();
+                        let _ = ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(Rect::from_min_size(
+                                    Pos2::ZERO,
+                                    vec2(1280.0, 800.0),
+                                )),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                egui::Window::new("mixed_mat_test")
+                                    .fixed_size([container_w, 0.0])
+                                    .show(ctx, |ui| {
+                                        ui.set_width(container_w);
+                                        let resp = ui.vertical(|ui| {
+                                            ui.set_width(container_w);
+                                            show_mixed_material_editor_measured(
+                                                ui,
+                                                "test_mixed",
+                                                &mut material,
+                                                Some(&mut recorded),
+                                            );
+                                        });
+                                        total_w = resp.response.rect.width();
+                                    });
+                            },
+                        );
+                    }
+
+                    assert_eq!(recorded.len(), row_count);
+
+                    let expected_total = *baseline_total_w.get_or_insert(total_w);
+                    assert!(
+                        (total_w - expected_total).abs() <= 0.5,
+                        "mode={mode:?} container={container_w} rows={row_count}: total width grew from {expected_total} to {total_w}"
+                    );
+                    assert!(
+                        total_w <= container_w + 0.5,
+                        "mode={mode:?} container={container_w} rows={row_count}: total width {total_w} exceeded container {container_w}"
+                    );
+
+                    let first = recorded[0];
+                    for (idx, m) in recorded.iter().enumerate() {
+                        assert!(
+                            (m.row_rect.width() - first.row_rect.width()).abs() <= 0.5,
+                            "mode={mode:?} container={container_w} rows={row_count} row {idx}: row width {} != row 0 width {}",
+                            m.row_rect.width(),
+                            first.row_rect.width()
+                        );
+                        assert!(
+                            (m.block_rect.width() - first.block_rect.width()).abs() <= 0.5,
+                            "mode={mode:?} container={container_w} rows={row_count} row {idx}: block input width {} != row 0 width {}",
+                            m.block_rect.width(),
+                            first.block_rect.width()
+                        );
+                        assert!(
+                            (m.close_rect.left() - first.close_rect.left()).abs() <= 0.5
+                                && (m.close_rect.right() - first.close_rect.right()).abs() <= 0.5,
+                            "mode={mode:?} container={container_w} rows={row_count} row {idx}: close button X [{}, {}] misaligned vs row 0 [{}, {}]",
+                            m.close_rect.left(),
+                            m.close_rect.right(),
+                            first.close_rect.left(),
+                            first.close_rect.right()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ground_cover_and_cave_and_ores_dialogs_do_not_grow_width_with_many_rows() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        // GroundCoverLayerForm: 1 row vs 15 rows in Blobs mode keeps the exact same modal width.
+        let measure_ground_cover = |rows: usize| -> f32 {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let mut form = GroundCoverLayerForm::default();
+            form.material.mode = MaterialMode::Blobs;
+            form.material.rows = (0..rows)
+                .map(|i| MaterialRow {
+                    block: format!("minecraft:stone_{i}"),
+                    occurrence: 1000,
+                    scale: 16.0,
+                })
+                .collect();
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = form.show(ctx);
+                    },
+                );
+            }
+            ctx.memory(|m| m.area_rect(egui::Id::new("New ground cover layer")))
+                .expect("ground cover modal rect")
+                .width()
+        };
+        let gc_1 = measure_ground_cover(1);
+        let gc_15 = measure_ground_cover(15);
+        assert!(
+            (gc_15 - gc_1).abs() <= 0.5,
+            "GroundCoverLayerForm modal width grew from {gc_1} (1 row) to {gc_15} (15 rows)"
+        );
+
+        // CaveLayerForm: enabling ceiling material with 12 rows does not widen the modal.
+        let measure_cave = |rows: usize| -> f32 {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let mut form = CaveLayerForm {
+                ceiling_has_material: true,
+                ceiling_material: MixedMaterial {
+                    mode: MaterialMode::Blobs,
+                    rows: (0..rows)
+                        .map(|i| MaterialRow {
+                            block: format!("minecraft:deepslate_{i}"),
+                            occurrence: 1000,
+                            scale: 16.0,
+                        })
+                        .collect(),
+                    layer_scale: 4.0,
+                },
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = form.show(ctx);
+                    },
+                );
+            }
+            ctx.memory(|m| m.area_rect(egui::Id::new("New Cave/Tunnel Layer")))
+                .expect("cave modal rect")
+                .width()
+        };
+        let cave_1 = measure_cave(1);
+        let cave_12 = measure_cave(12);
+        assert!(
+            (cave_12 - cave_1).abs() <= 0.5,
+            "CaveLayerForm modal width grew from {cave_1} (1 row) to {cave_12} (12 rows)"
+        );
+
+        // OresLayerForm: 1 entry vs 16 vanilla entries keeps the exact same modal width.
+        let measure_ores = |vanilla: bool| -> f32 {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let mut form = OresLayerForm::default();
+            if !vanilla {
+                form.entries.truncate(1);
+            }
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = form.show(ctx);
+                    },
+                );
+            }
+            ctx.memory(|m| m.area_rect(egui::Id::new("New Custom Ores Layer")))
+                .expect("ores modal rect")
+                .width()
+        };
+        let ores_1 = measure_ores(false);
+        let ores_16 = measure_ores(true);
+        assert!(
+            (ores_16 - ores_1).abs() <= 0.5,
+            "OresLayerForm modal width grew from {ores_1} (1 row) to {ores_16} (16 rows)"
+        );
     }
 }

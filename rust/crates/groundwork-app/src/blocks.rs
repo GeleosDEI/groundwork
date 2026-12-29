@@ -997,10 +997,15 @@ pub fn block_id_edit(
         set_cursor_to_end(ui.ctx(), edit_id, value);
     }
 
+    // TextEdit::desired_width specifies the inner text area excluding its horizontal margin,
+    // so subtract the margin to keep the widget's allocated outer width equal to `width`.
+    const EDIT_MARGIN: Margin = Margin::symmetric(4.0, 2.0);
+    let inner_width = (width - EDIT_MARGIN.sum().x).max(24.0);
     let output = egui::TextEdit::singleline(value)
         .id(edit_id)
         .hint_text(hint)
-        .desired_width(width)
+        .margin(EDIT_MARGIN)
+        .desired_width(inner_width)
         .lock_focus(popup_active)
         .show(ui);
     let mut response = output.response;
@@ -1436,5 +1441,46 @@ mod tests {
         });
         assert!(changed, "Tab completion should mark response changed");
         assert_eq!(value, "minecraft:deepslate");
+    }
+
+    #[test]
+    fn block_id_edit_outer_width_matches_requested_width() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut short = "minecraft:stone".to_owned();
+        let mut long =
+            "minecraft:waxed_weathered_cut_copper_stairs[facing=north,waterlogged=true]".to_owned();
+        let mut short_outer_w = 0.0;
+        let mut long_outer_w = 0.0;
+
+        // Measure the actual space allocated in the parent Ui (TextEdit::show returns its inner
+        // rect in response.rect while allocating inner + margin in the parent Ui).
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                short_outer_w = ui
+                    .horizontal(|ui| {
+                        block_id_edit(ui, "short_w_test", &mut short, "hint", 180.0);
+                    })
+                    .response
+                    .rect
+                    .width();
+                long_outer_w = ui
+                    .horizontal(|ui| {
+                        block_id_edit(ui, "long_w_test", &mut long, "hint", 260.0);
+                    })
+                    .response
+                    .rect
+                    .width();
+            });
+        });
+
+        assert!(
+            (short_outer_w - 180.0).abs() <= 0.5,
+            "expected short block_id_edit allocated outer width ~180.0, got {short_outer_w}"
+        );
+        assert!(
+            (long_outer_w - 260.0).abs() <= 0.5,
+            "expected long block_id_edit allocated outer width ~260.0, got {long_outer_w}"
+        );
     }
 }

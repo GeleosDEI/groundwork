@@ -1475,6 +1475,7 @@ impl App {
             } else {
                 ui.add_space(4.0);
                 ui.spacing_mut().item_spacing.y = 3.0;
+                let list_w = ui.available_width();
                 for layer in custom_layers {
                     let id = layer.id();
                     let selected = self.paint.custom_layer_id.as_deref() == Some(id);
@@ -1482,7 +1483,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         let btn_w = 20.0;
-                        let row_w = (ui.available_width() - btn_w * 2.0 - 6.0).max(80.0);
+                        let row_w = (list_w - btn_w * 2.0 - 6.0).max(80.0);
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(row_w, 26.0), Sense::click());
                         if ui.is_rect_visible(rect) {

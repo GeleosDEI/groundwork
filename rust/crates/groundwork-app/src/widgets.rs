@@ -14,10 +14,13 @@ pub fn search_box(ui: &mut egui::Ui, filter: &mut String, hint: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         icons::draw_inline(ui, Icon::Search, 14.0, theme::MUTED);
+        const EDIT_MARGIN: egui::Margin = egui::Margin::symmetric(4.0, 2.0);
+        let inner_w = (ui.available_width() - EDIT_MARGIN.sum().x).max(24.0);
         ui.add(
             egui::TextEdit::singleline(filter)
                 .hint_text(hint)
-                .desired_width(ui.available_width()),
+                .margin(EDIT_MARGIN)
+                .desired_width(inner_w),
         );
     });
 }
@@ -136,6 +139,7 @@ pub fn terrain_picker_with_custom(
                     })
                     .collect();
 
+                let list_w = ui.available_width();
                 for ct in matching_custom {
                     let Some(terrain) = ct.terrain() else {
                         continue;
@@ -145,7 +149,7 @@ pub fn terrain_picker_with_custom(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let edit_w = 24.0;
-                            let row_w = (ui.available_width() - edit_w - 4.0).max(80.0);
+                            let row_w = (list_w - edit_w - 4.0).max(80.0);
                             if custom_terrain_row(
                                 ui,
                                 row_w,
