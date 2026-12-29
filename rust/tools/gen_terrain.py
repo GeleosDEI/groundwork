@@ -32,12 +32,12 @@ for colour in ["WHITE", "ORANGE", "MAGENTA", "LIGHT_BLUE", "YELLOW", "LIME", "PI
 # adds plants. The exporter implements them; the top/under pair here is only
 # their representative colour for previews.
 APPROXIMATIONS = {
-    "GRASS": ("grass_block", "grass_block"), "ROCK": ("stone", "stone"), "SNOW": ("stone", "stone"),
+    "GRASS": ("grass_block", "dirt"), "ROCK": ("stone", "stone"), "SNOW": ("stone", "stone"),
     "DESERT": ("sand", "sand"), "NETHERLIKE": ("netherrack", "netherrack"),
-    "RESOURCES": ("stone", "stone"), "BEACHES": ("grass_block", "grass_block"),
+    "RESOURCES": ("stone", "stone"), "BEACHES": ("grass_block", "dirt"),
     "MESA": ("terracotta", "terracotta"), "RED_DESERT": ("red_sand", "red_sand"),
     "STONE_MIX": ("stone", "stone"), "GRASS_PATH": ("dirt_path", "dirt"),
-    "BARE_BEACHES": ("grass_block", "grass_block"),
+    "BARE_BEACHES": ("grass_block", "dirt"),
 }
 
 # Biome ids (WorldPainter's legacy numbering) used as terrain defaults.

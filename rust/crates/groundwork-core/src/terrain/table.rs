@@ -171,7 +171,7 @@ pub enum Terrain {
 }
 
 pub(super) const TABLE: [TerrainInfo; 162] = [
-    TerrainInfo { terrain: Terrain::Grass, id: "GRASS", name: "Grass", top: Some("minecraft:grass_block"), under: Some("minecraft:grass_block"), fidelity: Fidelity::Mixed, default_biome: 1 },
+    TerrainInfo { terrain: Terrain::Grass, id: "GRASS", name: "Grass", top: Some("minecraft:grass_block"), under: Some("minecraft:dirt"), fidelity: Fidelity::Mixed, default_biome: 1 },
     TerrainInfo { terrain: Terrain::Dirt, id: "DIRT", name: "Dirt", top: Some("minecraft:dirt"), under: Some("minecraft:dirt"), fidelity: Fidelity::Exact, default_biome: 1 },
     TerrainInfo { terrain: Terrain::Sand, id: "SAND", name: "Sand", top: Some("minecraft:sand"), under: Some("minecraft:sand"), fidelity: Fidelity::Exact, default_biome: 1 },
     TerrainInfo { terrain: Terrain::Sandstone, id: "SANDSTONE", name: "Sandstone", top: Some("minecraft:sandstone"), under: Some("minecraft:sandstone"), fidelity: Fidelity::Exact, default_biome: 1 },
@@ -192,7 +192,7 @@ pub(super) const TABLE: [TerrainInfo; 162] = [
     TerrainInfo { terrain: Terrain::Desert, id: "DESERT", name: "Desert", top: Some("minecraft:sand"), under: Some("minecraft:sand"), fidelity: Fidelity::Mixed, default_biome: 2 },
     TerrainInfo { terrain: Terrain::Netherlike, id: "NETHERLIKE", name: "Netherlike", top: Some("minecraft:netherrack"), under: Some("minecraft:netherrack"), fidelity: Fidelity::Mixed, default_biome: 8 },
     TerrainInfo { terrain: Terrain::Resources, id: "RESOURCES", name: "Resources", top: Some("minecraft:stone"), under: Some("minecraft:stone"), fidelity: Fidelity::Mixed, default_biome: 1 },
-    TerrainInfo { terrain: Terrain::Beaches, id: "BEACHES", name: "Beaches", top: Some("minecraft:grass_block"), under: Some("minecraft:grass_block"), fidelity: Fidelity::Mixed, default_biome: 16 },
+    TerrainInfo { terrain: Terrain::Beaches, id: "BEACHES", name: "Beaches", top: Some("minecraft:grass_block"), under: Some("minecraft:dirt"), fidelity: Fidelity::Mixed, default_biome: 16 },
     TerrainInfo { terrain: Terrain::Custom1, id: "CUSTOM_1", name: "Custom 1", top: None, under: None, fidelity: Fidelity::Custom, default_biome: 1 },
     TerrainInfo { terrain: Terrain::Custom2, id: "CUSTOM_2", name: "Custom 2", top: None, under: None, fidelity: Fidelity::Custom, default_biome: 1 },
     TerrainInfo { terrain: Terrain::Custom3, id: "CUSTOM_3", name: "Custom 3", top: None, under: None, fidelity: Fidelity::Custom, default_biome: 1 },
@@ -200,7 +200,7 @@ pub(super) const TABLE: [TerrainInfo; 162] = [
     TerrainInfo { terrain: Terrain::Custom5, id: "CUSTOM_5", name: "Custom 5", top: None, under: None, fidelity: Fidelity::Custom, default_biome: 1 },
     TerrainInfo { terrain: Terrain::Mycelium, id: "MYCELIUM", name: "Mycelium", top: Some("minecraft:mycelium"), under: Some("minecraft:dirt"), fidelity: Fidelity::Exact, default_biome: 14 },
     TerrainInfo { terrain: Terrain::EndStone, id: "END_STONE", name: "End Stone", top: Some("minecraft:end_stone"), under: Some("minecraft:end_stone"), fidelity: Fidelity::Exact, default_biome: 9 },
-    TerrainInfo { terrain: Terrain::BareGrass, id: "BARE_GRASS", name: "Bare Grass", top: Some("minecraft:grass_block"), under: Some("minecraft:grass_block"), fidelity: Fidelity::Exact, default_biome: 1 },
+    TerrainInfo { terrain: Terrain::BareGrass, id: "BARE_GRASS", name: "Bare Grass", top: Some("minecraft:grass_block"), under: Some("minecraft:dirt"), fidelity: Fidelity::Exact, default_biome: 1 },
     TerrainInfo { terrain: Terrain::Custom6, id: "CUSTOM_6", name: "Custom 6", top: None, under: None, fidelity: Fidelity::Custom, default_biome: 1 },
     TerrainInfo { terrain: Terrain::Custom7, id: "CUSTOM_7", name: "Custom 7", top: None, under: None, fidelity: Fidelity::Custom, default_biome: 1 },
     TerrainInfo { terrain: Terrain::Custom8, id: "CUSTOM_8", name: "Custom 8", top: None, under: None, fidelity: Fidelity::Custom, default_biome: 1 },
@@ -330,7 +330,7 @@ pub(super) const TABLE: [TerrainInfo; 162] = [
     TerrainInfo { terrain: Terrain::CrimsonNylium, id: "CRIMSON_NYLIUM", name: "Crimson Nylium", top: Some("minecraft:crimson_nylium"), under: Some("minecraft:netherrack"), fidelity: Fidelity::Exact, default_biome: 8 },
     TerrainInfo { terrain: Terrain::Calcite, id: "CALCITE", name: "Calcite", top: Some("minecraft:calcite"), under: Some("minecraft:calcite"), fidelity: Fidelity::Exact, default_biome: 1 },
     TerrainInfo { terrain: Terrain::Mud, id: "MUD", name: "Mud", top: Some("minecraft:mud"), under: Some("minecraft:mud"), fidelity: Fidelity::Exact, default_biome: 1 },
-    TerrainInfo { terrain: Terrain::BareBeaches, id: "BARE_BEACHES", name: "Bare Beaches", top: Some("minecraft:grass_block"), under: Some("minecraft:grass_block"), fidelity: Fidelity::Mixed, default_biome: 16 },
+    TerrainInfo { terrain: Terrain::BareBeaches, id: "BARE_BEACHES", name: "Bare Beaches", top: Some("minecraft:grass_block"), under: Some("minecraft:dirt"), fidelity: Fidelity::Mixed, default_biome: 16 },
     TerrainInfo { terrain: Terrain::Moss, id: "MOSS", name: "Moss", top: Some("minecraft:moss_block"), under: Some("minecraft:moss_block"), fidelity: Fidelity::Exact, default_biome: 1 },
     TerrainInfo { terrain: Terrain::PaleMoss, id: "PALE_MOSS", name: "Pale Moss", top: Some("minecraft:pale_moss_block"), under: Some("minecraft:pale_moss_block"), fidelity: Fidelity::Exact, default_biome: 1 },
 ];

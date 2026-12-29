@@ -64,8 +64,8 @@ fn is_fluid_or_ice(name: &str) -> bool {
     matches!(strip_mc(name), "water" | "lava" | "bubble_column" | "ice")
 }
 
-/// Returns true for blocks considered solid for object collision and underground replacement rules.
-fn is_solid_block(name: &str) -> bool {
+/// Returns true for blocks considered solid for object collision, turf burying, and underground rules.
+pub(crate) fn is_solid_block(name: &str) -> bool {
     let id = strip_mc(name);
     !is_air_name(name)
         && !is_fluid_name(name)
@@ -80,18 +80,7 @@ fn is_cave_coatable_solid(name: &str) -> bool {
 
 /// Natural underground stone blocks replaceable by [`OresLayer`] veins.
 fn is_ore_host_stone(name: &str) -> bool {
-    matches!(
-        strip_mc(name),
-        "stone"
-            | "deepslate"
-            | "tuff"
-            | "granite"
-            | "diorite"
-            | "andesite"
-            | "netherrack"
-            | "blackstone"
-            | "end_stone"
-    )
+    crate::underground::is_ore_host_rock(name)
 }
 
 /// Host blocks that trigger automatic `OreEntry::deepslate_block` substitution.
@@ -935,8 +924,9 @@ fn apply_ground_cover_layer(
             }
 
             let surface_y = columns.height[lz as usize][lx as usize];
+            let water = tile.water_level(tx, ty).min(max_y - 1);
+            let dirt_id = blocks.id("minecraft:dirt");
             if layer.thickness > 0 {
-                let water = tile.water_level(tx, ty).min(max_y - 1);
                 let lava = tile.layer_value(layers::FLOOD_WITH_LAVA, tx, ty) == 1;
                 clear_vegetation_column(blocks, lx, lz, surface_y, water, lava, max_y);
                 let mut new_top = surface_y;
@@ -954,7 +944,24 @@ fn apply_ground_cover_layer(
                     new_top = y;
                 }
                 columns.height[lz as usize][lx as usize] = new_top;
+                // Convert any buried grass/podzol/mycelium/dirt_path (including the
+                // original surface block beneath solid ground cover) into dirt.
+                for y in surface_y.max(min_y)..=new_top {
+                    let Some(cur) = blocks.get(lx, y, lz) else {
+                        continue;
+                    };
+                    let cur_name = blocks.name(cur);
+                    let buried = blocks
+                        .get(lx, y + 1, lz)
+                        .is_some_and(|above| is_solid_block(blocks.name(above)));
+                    if (buried && crate::chunk::is_surface_turf(cur_name))
+                        || (water > y && crate::chunk::is_submerged_turf(cur_name))
+                    {
+                        blocks.put(lx, y, lz, dirt_id);
+                    }
+                }
             } else {
+                let mut lowest_y = surface_y;
                 for step in 0..eff_thickness {
                     let y = surface_y - step;
                     if y < floor_y {
@@ -966,6 +973,24 @@ fn apply_ground_cover_layer(
                     let block = layer.material.sample(wx, y, wz, world_seed);
                     let id = blocks.id(block);
                     blocks.put(lx, y, lz, id);
+                    lowest_y = y;
+                }
+                // Convert any buried turf within or directly below the dug cover to dirt.
+                let scan_lo = (lowest_y - 1).max(min_y);
+                let scan_hi = surface_y.min(max_y - 1);
+                for y in scan_lo..=scan_hi {
+                    let Some(cur) = blocks.get(lx, y, lz) else {
+                        continue;
+                    };
+                    let cur_name = blocks.name(cur);
+                    let buried = blocks
+                        .get(lx, y + 1, lz)
+                        .is_some_and(|above| is_solid_block(blocks.name(above)));
+                    if (buried && crate::chunk::is_surface_turf(cur_name))
+                        || (water > y && crate::chunk::is_submerged_turf(cur_name))
+                    {
+                        blocks.put(lx, y, lz, dirt_id);
+                    }
                 }
             }
         }

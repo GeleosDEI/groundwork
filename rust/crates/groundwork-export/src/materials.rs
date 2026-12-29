@@ -199,8 +199,10 @@ impl Materials {
                         "minecraft:sand"
                     } else if -noise >= self.beach_gravel_chance {
                         "minecraft:gravel"
-                    } else {
+                    } else if z == height {
                         "minecraft:grass_block"
+                    } else {
+                        "minecraft:dirt"
                     }
                 }
             }
@@ -240,7 +242,7 @@ impl Materials {
                 if z == height {
                     "minecraft:dirt_path"
                 } else {
-                    "minecraft:grass_block"
+                    "minecraft:dirt"
                 }
             }
             _ => return None,

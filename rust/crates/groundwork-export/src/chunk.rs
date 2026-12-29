@@ -13,6 +13,23 @@ use std::sync::Mutex;
 const AIR: &str = "minecraft:air";
 const STONE: &str = "minecraft:stone";
 
+/// Returns true for surface-only turf blocks (`grass_block`, `podzol`,
+/// `mycelium`, `dirt_path`) that become `minecraft:dirt` whenever buried
+/// beneath another solid block.
+pub(crate) fn is_surface_turf(name: &str) -> bool {
+    let base = name.split('[').next().unwrap_or(name).trim();
+    let id = base.strip_prefix("minecraft:").unwrap_or(base);
+    matches!(id, "grass_block" | "podzol" | "mycelium" | "dirt_path")
+}
+
+/// Returns true for turf blocks (`grass_block`, `mycelium`) that turn into
+/// `minecraft:dirt` when submerged under water or lava.
+pub(crate) fn is_submerged_turf(name: &str) -> bool {
+    let base = name.split('[').next().unwrap_or(name).trim();
+    let id = base.strip_prefix("minecraft:").unwrap_or(base);
+    matches!(id, "grass_block" | "mycelium")
+}
+
 /// Per-dimension state shared by every chunk of an export.
 pub struct Context<'a> {
     pub data_version: i32,
@@ -275,7 +292,7 @@ pub(crate) fn build_blocks(
     let mut column_biomes = [[0u8; 4]; 4];
     let mut is_void = [[false; 16]; 16];
     let mut problems = BTreeSet::new();
-    let deepslate_transition = dim.subsurface_block == STONE;
+    let deepslate_transition = crate::underground::is_overworld_stone_geology(dim);
 
     for lz in 0..16 {
         for lx in 0..16 {
@@ -332,12 +349,16 @@ pub(crate) fn build_blocks(
                 // Minecraft turns submerged grass and mycelium into dirt on random
                 // ticks anyway; do it up front. (Java WorldPainter leaves this to
                 // the game.)
-                let top = if underwater
-                    && matches!(top, "minecraft:grass_block" | "minecraft:mycelium")
-                {
+                let top = if underwater && is_submerged_turf(top) {
                     "minecraft:dirt"
                 } else {
                     top
+                };
+                // Never stack surface-only turf blocks below y == height.
+                let under = if is_surface_turf(under) {
+                    "minecraft:dirt"
+                } else {
+                    under
                 };
                 (blocks.id(top), blocks.id(under))
             };
@@ -357,6 +378,7 @@ pub(crate) fn build_blocks(
             columns.height[lz as usize][lx as usize] = height;
 
             let mut surface_id = top_id;
+            let dirt_id = blocks.id("minecraft:dirt");
             for y in min_y..=height {
                 let id = if y == min_y && dim.bedrock {
                     bedrock_id
@@ -365,12 +387,19 @@ pub(crate) fn build_blocks(
                         d if d < depth_limit => {
                             if let Some(ct) = custom_terrain {
                                 let sampled = ct.material.sample(wx, y, wz, ctx.world_seed);
-                                blocks.id(sampled)
+                                if d == 0 && underwater && is_submerged_turf(sampled) {
+                                    dirt_id
+                                } else {
+                                    blocks.id(sampled)
+                                }
                             } else {
                                 match ctx.materials.top_layer_block(terrain, wx, wz, y, height) {
-                                    // Mixed terrains pick per block.
-                                    Some("minecraft:grass_block") if d == 0 && underwater => {
-                                        blocks.id("minecraft:dirt")
+                                    // Mixed terrains pick per block; never stack turf below surface.
+                                    Some(block) if d > 0 && is_surface_turf(block) => dirt_id,
+                                    Some(block)
+                                        if d == 0 && underwater && is_submerged_turf(block) =>
+                                    {
+                                        dirt_id
                                     }
                                     Some(block) => blocks.id(block),
                                     None if d == 0 => top_id,
@@ -388,6 +417,22 @@ pub(crate) fn build_blocks(
                     surface_id = id;
                 }
                 blocks.set(lx, y, lz, id);
+            }
+            // Convert any buried grass_block/podzol/mycelium/dirt_path in CustomTerrain
+            // top layers to dirt whenever covered by a solid block directly above.
+            if custom_terrain.is_some() {
+                let top_lo = (height - depth_limit + 1).max(min_y + i32::from(dim.bedrock));
+                for y in top_lo..height {
+                    if let (Some(cur), Some(above)) =
+                        (blocks.get(lx, y, lz), blocks.get(lx, y + 1, lz))
+                    {
+                        if is_surface_turf(blocks.name(cur))
+                            && crate::custom::is_solid_block(blocks.name(above))
+                        {
+                            blocks.set(lx, y, lz, dirt_id);
+                        }
+                    }
+                }
             }
             if underwater {
                 for y in height + 1..=water {
@@ -426,10 +471,9 @@ pub(crate) fn build_blocks(
 
     let mut biomes = Biomes3D::from_columns(min_y, max_y, &column_biomes);
 
-    crate::underground::resources(dim, &mut blocks, &columns, chunk_x, chunk_z, min_y);
-    crate::custom::ores(
+    // 1. Natural Overworld underground rock/soil pockets (before caves & ores).
+    crate::underground::geology_rock_pockets(
         dim,
-        ctx,
         &mut blocks,
         &columns,
         chunk_x,
@@ -437,6 +481,7 @@ pub(crate) fn build_blocks(
         min_y,
         max_y,
     );
+    // 2. Carve ALL caves (built-in caverns + custom cave layers) before ore generation.
     crate::underground::caverns(
         dim,
         &ctx.caverns,
@@ -453,6 +498,29 @@ pub(crate) fn build_blocks(
         &columns,
         &mut biomes,
         &mut problems,
+        chunk_x,
+        chunk_z,
+        min_y,
+        max_y,
+    );
+    // 3. Place ALL underground ores (only into remaining solid host rock).
+    crate::underground::resources(dim, &mut blocks, &columns, chunk_x, chunk_z, min_y);
+    crate::custom::ores(
+        dim,
+        ctx,
+        &mut blocks,
+        &columns,
+        chunk_x,
+        chunk_z,
+        min_y,
+        max_y,
+    );
+    // 4. Natural Overworld amethyst geodes (after rock blobs, caves, and ores).
+    crate::underground::geology_geodes(
+        dim,
+        ctx,
+        &mut blocks,
+        &columns,
         chunk_x,
         chunk_z,
         min_y,
@@ -564,9 +632,10 @@ fn place_plant(blocks: &mut Blocks, x: i32, z: i32, ground: i32, max_y: i32, pla
     }
 }
 
-/// Vanilla-like stone→deepslate gradient between y=0 and y=8.
+/// Vanilla MC 1.18–1.21 stone→deepslate gradient: `y <= 0` is 100% deepslate,
+/// `y = 1..=7` blends with `(8 - y) / 8.0` chance of deepslate, `y >= 8` is stone.
 fn is_deepslate(seed: u64, x: i32, y: i32, z: i32) -> bool {
-    y < 0 || (y < 8 && hash01(seed ^ 0xdee5, x ^ (y << 20), z) < (8 - y) as f32 / 8.0)
+    y <= 0 || (y < 8 && hash01(seed ^ 0xdee5, x ^ (y << 20), z) < (8 - y) as f32 / 8.0)
 }
 
 /// WorldPainter's Biome layer value → biome id; "auto" columns prefer a

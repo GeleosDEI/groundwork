@@ -130,8 +130,8 @@ fn exports_a_loadable_world_layout() {
     assert_eq!(block_at(&chunk, 0, -64, 0), "minecraft:bedrock");
     assert_eq!(block_at(&chunk, 0, -10, 0), "minecraft:deepslate");
     assert_eq!(block_at(&chunk, 0, 70, 0), "minecraft:grass_block");
-    // Like Java, Bare Grass uses grass for its whole top layer.
-    assert_eq!(block_at(&chunk, 0, 69, 0), "minecraft:grass_block");
+    // Only the exposed surface block gets grass_block; subsurface top-layer blocks use dirt.
+    assert_eq!(block_at(&chunk, 0, 69, 0), "minecraft:dirt");
     assert_eq!(block_at(&chunk, 0, 60, 0), "minecraft:stone");
     assert_eq!(block_at(&chunk, 0, 71, 0), "minecraft:air");
     // Lake: dirt bottom (grass converted), water, ice on top, snow on the shore.
@@ -388,18 +388,30 @@ fn ores_and_caverns() {
         });
         dirt += count_blocks(&chunk, |b| b == "minecraft:dirt");
         rock += count_blocks(&chunk, |b| {
-            b == "minecraft:stone" || b == "minecraft:deepslate"
+            matches!(
+                b,
+                "minecraft:stone"
+                    | "minecraft:deepslate"
+                    | "minecraft:granite"
+                    | "minecraft:diorite"
+                    | "minecraft:andesite"
+                    | "minecraft:tuff"
+                    | "minecraft:calcite"
+            )
         });
     }
     let solid = (ores + deep_ores + dirt + rock) as f32;
-    // WorldPainter's table gives ~3% ores and ~5.7% dirt in the rock.
+    // Built-in ores (~1-6%) plus natural MC 1.21 Overworld dirt pockets (~0.1-3%).
     assert!(
-        ores > 0 && deep_ores > 0,
-        "ores {ores}, deepslate ores {deep_ores}"
+        ores > 0 && deep_ores > 0 && dirt > 0,
+        "ores {ores}, deepslate ores {deep_ores}, dirt {dirt}"
     );
     let (ore_share, dirt_share) = ((ores + deep_ores) as f32 / solid, dirt as f32 / solid);
     assert!((0.005..0.06).contains(&ore_share), "ore share {ore_share}");
-    assert!((0.02..0.1).contains(&dirt_share), "dirt share {dirt_share}");
+    assert!(
+        (0.001..0.05).contains(&dirt_share),
+        "dirt share {dirt_share}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 
     // Caverns at full strength hollow out a good part of the rock, but never
@@ -2519,6 +2531,609 @@ fn custom_objects_expanded_attributes_litematic_and_cross_chunk_leaf_decay_bfs()
     assert_eq!(ls_props.get("facing").map(String::as_str), Some("east"));
     // Second pillar collided with iron_block under CollideMode::SolidBlocks and was rejected.
     assert_eq!(block_at(&chunk4, 10, 71, 6), "minecraft:iron_block");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn no_floating_ores_or_springs_in_caves() {
+    let make_base = || {
+        let mut dim = generate(&GenerateOptions {
+            width_tiles: 1,
+            length_tiles: 1,
+            hilliness: 0.0,
+            base_height: 100.0,
+            water_level: -64,
+            terrain: Terrain::Stone,
+            seed: 909,
+            ..Default::default()
+        })
+        .unwrap();
+        dim.caverns_level = 15;
+
+        // Large custom cave chamber spanning y = 20..=36 across chunks (0..2, 0..2).
+        let mut upper_cave = CaveLayer::new("upper_chamber", "Upper Chamber");
+        upper_cave.floor_mode = FloorMode::FixedLevel;
+        upper_cave.floor_level = 20;
+        upper_cave.ceiling_mode = CeilingMode::FixedLevel;
+        upper_cave.ceiling_level = 36;
+        upper_cave.wall_bottom_width = 0;
+        upper_cave.wall_top_width = 0;
+        upper_cave.fill = CaveFillMode::CaveAir;
+        let upper_layer = CustomLayer::Cave(upper_cave);
+        let upper_key = upper_layer.layer_key();
+
+        // Deep custom cave chamber in deepslate spanning y = -40..=-24.
+        let mut deep_cave = CaveLayer::new("deep_chamber", "Deep Chamber");
+        deep_cave.floor_mode = FloorMode::FixedLevel;
+        deep_cave.floor_level = -40;
+        deep_cave.ceiling_mode = CeilingMode::FixedLevel;
+        deep_cave.ceiling_level = -24;
+        deep_cave.wall_bottom_width = 0;
+        deep_cave.wall_top_width = 0;
+        deep_cave.fill = CaveFillMode::CaveAir;
+        let deep_layer = CustomLayer::Cave(deep_cave);
+        let deep_key = deep_layer.layer_key();
+
+        for z in 4..28 {
+            for x in 4..28 {
+                dim.set_custom_layer_value_at(&upper_key, DataSize::Bit, 0, x, z, 1);
+                dim.set_custom_layer_value_at(&deep_key, DataSize::Bit, 0, x, z, 1);
+            }
+        }
+        (dim, upper_layer, deep_layer)
+    };
+
+    // Baseline export: caves ONLY (no built-in resources, no custom ores).
+    let (mut dim_caves, upper1, deep1) = make_base();
+    dim_caves.resources_level = 0;
+    let mut world_caves = World::new("CavesOnly", 909, dim_caves);
+    world_caves.add_custom_layer(upper1);
+    world_caves.add_custom_layer(deep1);
+    let dir_caves = temp_dir("floating-ores-caves-only");
+    export(&world_caves, &dir_caves, &ExportOptions::default()).unwrap();
+
+    // Full export: SAME caves + max Resources + high-intensity CustomLayer::Ores
+    // (including non-"_ore" blocks that previously floated inside caverns).
+    let (mut dim_full, upper2, deep2) = make_base();
+    dim_full.resources_level = 15;
+    let dense_ores = CustomLayer::Ores(OresLayer {
+        id: "dense_custom_ores".into(),
+        name: "Dense Custom Ores".into(),
+        colour: [255, 140, 40],
+        pattern: OverlayPattern::Stipple,
+        entries: vec![
+            OreEntry {
+                block: "minecraft:raw_iron_block".into(),
+                deepslate_block: Some("minecraft:ancient_debris".into()),
+                colour: [200, 140, 100],
+                intensity: 80.0,
+                variation: 0.0,
+                vein_size: 16,
+                min_y: -60,
+                max_y: 90,
+                distribution: OreDistribution::Uniform,
+            },
+            OreEntry {
+                block: "minecraft:diamond_ore".into(),
+                deepslate_block: Some("minecraft:deepslate_diamond_ore".into()),
+                colour: [80, 230, 230],
+                intensity: 80.0,
+                variation: 0.0,
+                vein_size: 12,
+                min_y: -60,
+                max_y: 90,
+                distribution: OreDistribution::Uniform,
+            },
+        ],
+    });
+    let ore_key = dense_ores.layer_key();
+    for z in 0..48 {
+        for x in 0..48 {
+            dim_full.set_custom_layer_value_at(&ore_key, DataSize::Nibble, 0, x, z, 15);
+        }
+    }
+    let mut world_full = World::new("CavesAndOres", 909, dim_full);
+    world_full.add_custom_layer(upper2);
+    world_full.add_custom_layer(deep2);
+    world_full.add_custom_layer(dense_ores);
+    let dir_full = temp_dir("floating-ores-full");
+    export(&world_full, &dir_full, &ExportOptions::default()).unwrap();
+
+    let mut reg_caves =
+        groundwork_anvil::RegionFile::open_read_only(dir_caves.join("region").join("r.0.0.mca"))
+            .unwrap();
+    let mut reg_full =
+        groundwork_anvil::RegionFile::open_read_only(dir_full.join("region").join("r.0.0.mca"))
+            .unwrap();
+
+    let is_ore_or_custom = |b: &str| {
+        b.ends_with("_ore") || b == "minecraft:raw_iron_block" || b == "minecraft:ancient_debris"
+    };
+
+    let (mut carved_air_count, mut custom_ore_count, mut builtin_ore_count) =
+        (0usize, 0usize, 0usize);
+    for cz in 0..3 {
+        for cx in 0..3 {
+            let base_chunk = reg_caves.read_chunk(cx, cz).unwrap().unwrap();
+            let full_chunk = reg_full.read_chunk(cx, cz).unwrap().unwrap();
+            let base_dec = crate::decode::DecodedChunk::decode(&base_chunk);
+            let full_dec = crate::decode::DecodedChunk::decode(&full_chunk);
+
+            for y in -63..95 {
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        let base_b = base_dec
+                            .blocks
+                            .get(lx, y, lz)
+                            .map(|id| base_dec.blocks.name(id))
+                            .unwrap_or("minecraft:air");
+                        let full_b = full_dec
+                            .blocks
+                            .get(lx, y, lz)
+                            .map(|id| full_dec.blocks.name(id))
+                            .unwrap_or("minecraft:air");
+
+                        // Any voxel carved to air/cave_air by caves MUST stay air/cave_air
+                        // (zero ores, zero water/lava springs floating in carved caves).
+                        if matches!(base_b, "minecraft:air" | "minecraft:cave_air") {
+                            carved_air_count += 1;
+                            assert!(
+                                !is_ore_or_custom(full_b)
+                                    && !matches!(full_b, "minecraft:water" | "minecraft:lava"),
+                                "floating block {full_b} found in carved cave air at chunk ({cx},{cz}) local ({lx},{y},{lz})"
+                            );
+                        }
+
+                        if matches!(
+                            full_b,
+                            "minecraft:raw_iron_block" | "minecraft:ancient_debris"
+                        ) {
+                            custom_ore_count += 1;
+                        } else if full_b.ends_with("_ore") {
+                            builtin_ore_count += 1;
+                        }
+
+                        // Every underground water/lava spring must be enclosed (no adjacent cave air).
+                        if matches!(full_b, "minecraft:water" | "minecraft:lava") {
+                            for (dx, dy, dz) in [
+                                (1, 0, 0),
+                                (-1, 0, 0),
+                                (0, 1, 0),
+                                (0, -1, 0),
+                                (0, 0, 1),
+                                (0, 0, -1),
+                            ] {
+                                if let Some(nb_id) = full_dec.blocks.get(lx + dx, y + dy, lz + dz) {
+                                    let nb = full_dec.blocks.name(nb_id);
+                                    assert!(
+                                        !matches!(nb, "minecraft:air" | "minecraft:cave_air"),
+                                        "unsupported fluid {full_b} adjacent to {nb} at ({lx},{y},{lz})"
+                                    );
+                                }
+                            }
+                        }
+
+                        // Custom cave interior chambers must remain 100% clean cave_air.
+                        let (wx, wz) = (cx * 16 + lx, cz * 16 + lz);
+                        if (4..28).contains(&wx)
+                            && (4..28).contains(&wz)
+                            && ((20..=36).contains(&y) || (-40..=-24).contains(&y))
+                        {
+                            assert_eq!(
+                                full_b, "minecraft:cave_air",
+                                "custom cave chamber contaminated at ({wx},{y},{wz})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        carved_air_count > 5_000,
+        "expected large carved caves, got {carved_air_count}"
+    );
+    assert!(
+        custom_ore_count > 500,
+        "expected abundant custom ores, got {custom_ore_count}"
+    );
+    assert!(
+        builtin_ore_count > 500,
+        "expected abundant built-in ores, got {builtin_ore_count}"
+    );
+
+    std::fs::remove_dir_all(&dir_caves).ok();
+    std::fs::remove_dir_all(&dir_full).ok();
+}
+
+#[test]
+fn natural_overworld_underground_geology_and_amethyst_geodes() {
+    // 2×1 tiles = 128 chunks so ~1-in-24 amethyst geodes appear reliably (~5 expected).
+    let mut dim = generate(&GenerateOptions {
+        width_tiles: 2,
+        length_tiles: 1,
+        hilliness: 0.0,
+        base_height: 110.0,
+        water_level: -64,
+        terrain: Terrain::Stone,
+        seed: 2026,
+        ..Default::default()
+    })
+    .unwrap();
+    // Disable Resources so every underground rock/soil/geode block comes purely from natural geology.
+    dim.resources_level = 0;
+
+    let world = World::new("NaturalGeology", 2026, dim);
+    let dir = temp_dir("natural-geology");
+    export(&world, &dir, &ExportOptions::default()).unwrap();
+
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut deepslate_by_y = [0usize; 10]; // y = 0..=9
+    let mut stone_by_y = [0usize; 10];
+    let mut granite_upper = 0usize;
+    let mut granite_lower = 0usize;
+    let mut tuff_above_deepslate = 0usize;
+    let mut underground_grass_block = 0usize;
+    let mut crystal_with_valid_facing = 0usize;
+
+    for rx in [-1, 0] {
+        let mut region = groundwork_anvil::RegionFile::open_read_only(
+            dir.join("region")
+                .join(groundwork_anvil::region_file_name(rx, 0)),
+        )
+        .unwrap();
+        let cx_range = if rx == -1 { 24..32 } else { 0..8 };
+        for cz in 0..8 {
+            for cx in cx_range.clone() {
+                let chunk = region.read_chunk(cx, cz).unwrap().unwrap();
+                let dec = crate::decode::DecodedChunk::decode(&chunk);
+                for y in -64..=105 {
+                    for lz in 0..16 {
+                        for lx in 0..16 {
+                            let id = dec.blocks.get(lx, y, lz).unwrap();
+                            let spec = dec.blocks.spec(id);
+                            let name = spec.name.as_str();
+                            *counts.entry(name.to_owned()).or_insert(0) += 1;
+
+                            if (0..=9).contains(&y) {
+                                if name == "minecraft:deepslate" {
+                                    deepslate_by_y[y as usize] += 1;
+                                } else if name == "minecraft:stone" {
+                                    stone_by_y[y as usize] += 1;
+                                }
+                            }
+                            if y == -64 {
+                                assert_eq!(name, "minecraft:bedrock", "bedrock must remain intact");
+                            }
+                            if name == "minecraft:granite" {
+                                if y >= 64 {
+                                    granite_upper += 1;
+                                } else if y <= 60 {
+                                    granite_lower += 1;
+                                }
+                            }
+                            if name == "minecraft:tuff" && y > 7 {
+                                tuff_above_deepslate += 1;
+                            }
+                            if name == "minecraft:grass_block" {
+                                underground_grass_block += 1;
+                            }
+                            if matches!(
+                                name,
+                                "minecraft:amethyst_cluster"
+                                    | "minecraft:large_amethyst_bud"
+                                    | "minecraft:medium_amethyst_bud"
+                                    | "minecraft:small_amethyst_bud"
+                            ) {
+                                let facing = spec
+                                    .prop("facing")
+                                    .expect("amethyst crystal must specify facing property");
+                                let (ox, oy, oz) = match facing {
+                                    "up" => (0, -1, 0),
+                                    "down" => (0, 1, 0),
+                                    "north" => (0, 0, 1),
+                                    "south" => (0, 0, -1),
+                                    "east" => (-1, 0, 0),
+                                    "west" => (1, 0, 0),
+                                    other => panic!("invalid crystal facing {other}"),
+                                };
+                                // When parent is inside the same chunk, confirm it is budding_amethyst.
+                                if let Some(parent_id) = dec.blocks.get(lx + ox, y + oy, lz + oz) {
+                                    assert_eq!(
+                                        dec.blocks.name(parent_id),
+                                        "minecraft:budding_amethyst",
+                                        "crystal with facing={facing} must attach to budding_amethyst"
+                                    );
+                                }
+                                crystal_with_valid_facing += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Vanilla MC 1.18–1.21 deepslate gradient: y=0 is 100% deepslate (0 stone),
+    //    y=1..=7 blends probabilistically, y>=8 is 0 deepslate.
+    assert_eq!(stone_by_y[0], 0, "y=0 must have zero stone");
+    assert!(deepslate_by_y[0] > 10_000, "y=0 must be deepslate");
+    for y in 1..=7 {
+        assert!(
+            deepslate_by_y[y] > 0 && stone_by_y[y] > 0,
+            "y={y} must blend deepslate ({}) and stone ({})",
+            deepslate_by_y[y],
+            stone_by_y[y]
+        );
+    }
+    assert!(
+        deepslate_by_y[1] > deepslate_by_y[7],
+        "deepslate share must decrease from y=1 ({}) to y=7 ({})",
+        deepslate_by_y[1],
+        deepslate_by_y[7]
+    );
+    assert_eq!(deepslate_by_y[8], 0, "y=8 must have zero deepslate");
+    assert_eq!(deepslate_by_y[9], 0, "y=9 must have zero deepslate");
+
+    // 2. All natural Overworld rock & soil pockets exist; tuff stays in deepslate layer; zero grass_block.
+    for required in [
+        "minecraft:granite",
+        "minecraft:diorite",
+        "minecraft:andesite",
+        "minecraft:tuff",
+        "minecraft:calcite",
+        "minecraft:dirt",
+        "minecraft:gravel",
+    ] {
+        assert!(
+            counts.get(required).copied().unwrap_or(0) > 500,
+            "expected abundant {required}, got {:?}",
+            counts.get(required)
+        );
+    }
+    assert!(
+        granite_upper > 0 && granite_lower > granite_upper,
+        "granite should be sparse upper ({granite_upper}) and common lower ({granite_lower})"
+    );
+    assert_eq!(
+        tuff_above_deepslate, 0,
+        "tuff pockets should stay strictly within deepslate/transition y <= 7"
+    );
+    assert_eq!(
+        underground_grass_block, 0,
+        "underground dirt pockets must never use grass_block"
+    );
+
+    // 3. Amethyst geodes: all shell layers + budding amethyst + inward-facing crystals.
+    for geode_block in [
+        "minecraft:smooth_basalt",
+        "minecraft:calcite",
+        "minecraft:amethyst_block",
+        "minecraft:budding_amethyst",
+        "minecraft:cave_air",
+        "minecraft:amethyst_cluster",
+    ] {
+        assert!(
+            counts.get(geode_block).copied().unwrap_or(0) > 0,
+            "expected amethyst geode block {geode_block}, counts={counts:?}"
+        );
+    }
+    assert!(
+        crystal_with_valid_facing > 0,
+        "expected amethyst crystals with valid facing attached to budding_amethyst"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+
+    // 4. Custom subsurface block (non-stone) is unaffected by Overworld stone geology.
+    let mut custom_dim = generate(&GenerateOptions {
+        width_tiles: 1,
+        length_tiles: 1,
+        hilliness: 0.0,
+        base_height: 80.0,
+        water_level: -64,
+        terrain: Terrain::Sandstone,
+        seed: 2026,
+        ..Default::default()
+    })
+    .unwrap();
+    custom_dim.subsurface_block = "minecraft:sandstone".into();
+    custom_dim.resources_level = 0;
+    let custom_world = World::new("CustomSubsurface", 2026, custom_dim);
+    let custom_dir = temp_dir("custom-subsurface-geology");
+    export(&custom_world, &custom_dir, &ExportOptions::default()).unwrap();
+    let mut creg =
+        groundwork_anvil::RegionFile::open_read_only(custom_dir.join("region").join("r.0.0.mca"))
+            .unwrap();
+    let cchunk = creg.read_chunk(0, 0).unwrap().unwrap();
+    assert_eq!(count_blocks(&cchunk, |b| b == "minecraft:deepslate"), 0);
+    assert_eq!(count_blocks(&cchunk, |b| b == "minecraft:granite"), 0);
+    assert_eq!(count_blocks(&cchunk, |b| b == "minecraft:tuff"), 0);
+    assert_eq!(count_blocks(&cchunk, |b| b == "minecraft:smooth_basalt"), 0);
+    assert_eq!(block_at(&cchunk, 4, -10, 4), "minecraft:sandstone");
+    std::fs::remove_dir_all(&custom_dir).ok();
+}
+
+#[test]
+fn no_stacked_or_buried_grass_block_layers() {
+    let mut dim = generate(&GenerateOptions {
+        width_tiles: 1,
+        length_tiles: 1,
+        hilliness: 0.0,
+        base_height: 70.0,
+        water_level: -64,
+        terrain: Terrain::Grass,
+        seed: 314,
+        ..Default::default()
+    })
+    .unwrap();
+    dim.resources_level = 0;
+    dim.top_layer_depth = 5;
+
+    // Assign distinct strips inside chunk (0, 0) and (1, 0):
+    // x = 0..2: Terrain::Grass
+    // x = 2..4: Terrain::BareGrass
+    // x = 4..6: Terrain::Podzol
+    // x = 6..8: Terrain::Mycelium
+    // x = 8..10: Terrain::GrassPath
+    // x = 10..12: Terrain::Custom1 (MixedMaterial::simple("minecraft:grass_block"))
+    // x = 12..14: Terrain::Grass + GroundCover(grass_block, thickness = +3)
+    // x = 14..16: Terrain::Grass + GroundCover(stone, thickness = +2)
+    // x = 16..24: Terrain::Beaches & x = 24..30: Terrain::BareBeaches
+    // x = 30..32: Terrain::Stone + GroundCover(grass_block, thickness = -3)
+    for z in 0..16 {
+        for x in 2..4 {
+            dim.set_terrain_at(x, z, Terrain::BareGrass);
+        }
+        for x in 4..6 {
+            dim.set_terrain_at(x, z, Terrain::Podzol);
+        }
+        for x in 6..8 {
+            dim.set_terrain_at(x, z, Terrain::Mycelium);
+        }
+        for x in 8..10 {
+            dim.set_terrain_at(x, z, Terrain::GrassPath);
+        }
+        for x in 10..12 {
+            dim.set_terrain_at(x, z, Terrain::Custom1);
+        }
+        for x in 16..24 {
+            dim.set_terrain_at(x, z, Terrain::Beaches);
+        }
+        for x in 24..30 {
+            dim.set_terrain_at(x, z, Terrain::BareBeaches);
+        }
+        for x in 30..32 {
+            dim.set_terrain_at(x, z, Terrain::Stone);
+        }
+    }
+
+    let grass_cover = CustomLayer::GroundCover(GroundCoverLayer {
+        id: "grass_stack".into(),
+        name: "Grass Stack".into(),
+        colour: [80, 180, 60],
+        pattern: OverlayPattern::SolidTint,
+        material: MixedMaterial::simple("minecraft:grass_block"),
+        thickness: 3,
+        edge_shape: EdgeShape::Sheer,
+        edge_width: 0,
+    });
+    let stone_cover = CustomLayer::GroundCover(GroundCoverLayer {
+        id: "stone_cap".into(),
+        name: "Stone Cap".into(),
+        colour: [130, 130, 130],
+        pattern: OverlayPattern::SolidTint,
+        material: MixedMaterial::simple("minecraft:stone"),
+        thickness: 2,
+        edge_shape: EdgeShape::Sheer,
+        edge_width: 0,
+    });
+    let neg_grass_cover = CustomLayer::GroundCover(GroundCoverLayer {
+        id: "neg_grass".into(),
+        name: "Negative Grass".into(),
+        colour: [60, 160, 60],
+        pattern: OverlayPattern::SolidTint,
+        material: MixedMaterial::simple("minecraft:grass_block"),
+        thickness: -3,
+        edge_shape: EdgeShape::Sheer,
+        edge_width: 0,
+    });
+
+    for z in 0..16 {
+        for x in 12..14 {
+            dim.set_custom_layer_value_at(&grass_cover.layer_key(), DataSize::Bit, 0, x, z, 1);
+        }
+        for x in 14..16 {
+            dim.set_custom_layer_value_at(&stone_cover.layer_key(), DataSize::Bit, 0, x, z, 1);
+        }
+        for x in 30..32 {
+            dim.set_custom_layer_value_at(&neg_grass_cover.layer_key(), DataSize::Bit, 0, x, z, 1);
+        }
+    }
+
+    let mut world = World::new("NoStackedGrass", 314, dim);
+    world.set_custom_terrain(CustomTerrain {
+        slot: 1,
+        name: "Custom Grass".into(),
+        colour: [90, 170, 50],
+        material: MixedMaterial::simple("minecraft:grass_block"),
+        default_biome: 1,
+    });
+    world.add_custom_layer(grass_cover);
+    world.add_custom_layer(stone_cover);
+    world.add_custom_layer(neg_grass_cover);
+
+    let dir = temp_dir("no-stacked-grass");
+    export(&world, &dir, &ExportOptions::default()).unwrap();
+
+    let mut region =
+        groundwork_anvil::RegionFile::open_read_only(dir.join("region").join("r.0.0.mca")).unwrap();
+    let chunk0 = region.read_chunk(0, 0).unwrap().unwrap();
+    let chunk1 = region.read_chunk(1, 0).unwrap().unwrap();
+
+    // Built-in surface terrains + CustomTerrain: turf ONLY at y=70, dirt at y=66..=69.
+    let expected_top = [
+        (0, "minecraft:grass_block"),  // Terrain::Grass
+        (2, "minecraft:grass_block"),  // Terrain::BareGrass
+        (4, "minecraft:podzol"),       // Terrain::Podzol
+        (6, "minecraft:mycelium"),     // Terrain::Mycelium
+        (8, "minecraft:dirt_path"),    // Terrain::GrassPath
+        (10, "minecraft:grass_block"), // CustomTerrain(grass_block)
+    ];
+    for (lx, top_block) in expected_top {
+        assert_eq!(block_at(&chunk0, lx, 70, 4), top_block, "lx={lx} top");
+        for y in 66..=69 {
+            assert_eq!(
+                block_at(&chunk0, lx, y, 4),
+                "minecraft:dirt",
+                "lx={lx} y={y} must be dirt, not stacked turf"
+            );
+        }
+    }
+
+    // GroundCover(grass_block, thickness = +3) over Terrain::Grass:
+    // y=73 is grass_block; y=72, 71, AND buried original surface y=70 (+ 66..=69) are all dirt!
+    assert_eq!(block_at(&chunk0, 12, 73, 4), "minecraft:grass_block");
+    for y in 66..=72 {
+        assert_eq!(
+            block_at(&chunk0, 12, y, 4),
+            "minecraft:dirt",
+            "stacked grass GroundCover y={y} must be dirt"
+        );
+    }
+
+    // GroundCover(stone, thickness = +2) over Terrain::Grass:
+    // y=71..=72 are stone, and the buried original grass_block at y=70 becomes dirt!
+    assert_eq!(block_at(&chunk0, 14, 72, 4), "minecraft:stone");
+    assert_eq!(block_at(&chunk0, 14, 71, 4), "minecraft:stone");
+    for y in 66..=70 {
+        assert_eq!(
+            block_at(&chunk0, 14, y, 4),
+            "minecraft:dirt",
+            "buried grass under solid GroundCover y={y} must be dirt"
+        );
+    }
+
+    // Beaches & BareBeaches in chunk (1, 0) lx=0..14: never place grass_block below y=70.
+    for lz in 0..16 {
+        for lx in 0..14 {
+            for y in 65..70 {
+                assert_ne!(
+                    block_at(&chunk1, lx, y, lz),
+                    "minecraft:grass_block",
+                    "beach column ({lx},{y},{lz}) must never have buried grass_block"
+                );
+            }
+        }
+    }
+
+    // Negative GroundCover(grass_block, thickness = -3) over Stone at lx=14..16 in chunk (1, 0):
+    assert_eq!(block_at(&chunk1, 14, 70, 4), "minecraft:grass_block");
+    assert_eq!(block_at(&chunk1, 14, 69, 4), "minecraft:dirt");
+    assert_eq!(block_at(&chunk1, 14, 68, 4), "minecraft:dirt");
+    assert_eq!(block_at(&chunk1, 14, 67, 4), "minecraft:stone");
 
     std::fs::remove_dir_all(&dir).ok();
 }
